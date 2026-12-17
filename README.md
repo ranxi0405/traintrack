@@ -6,7 +6,7 @@
 - 适配：Android 8.0（API 26）及以上，目标 API 34，无需 ROOT
 - 形态：单 APK，纯 Java，**不用 Gradle**，一个 `build.ps1` 直调 aapt2 / javac / d8 / zipalign / apksigner 出包
 - 体积：约 0.24–0.57 MB
-- 版本归档：`releases/` 里从 1.0 到 1.9.9 的全部安装包，`releases/src/` 是对应版本的源码压缩包
+- 版本归档：`releases/` 里从 1.0 到 1.9.9 的安装包，`releases/src/` 是对应版本的源码压缩包（1.9.6–1.9.8 三版未收录，原因见文末「版本」）
 
 ## 功能
 
@@ -91,4 +91,6 @@ java -Dfile.encoding=UTF-8 -cp tools\out com.doubao.traintrack.TT sample-data\sa
 
 ## 版本
 
-见 [CHANGELOG.md](CHANGELOG.md)。
+已收录 1.0 → 1.9.5、1.9.9 的安装包与源码包，逐版变更见 [CHANGELOG.md](CHANGELOG.md)。
+
+1.9.6–1.9.8 三版**未收录**：这三版把一张作者自己拍的照片做成了应用图标，原包不宜公开，对应源码包也一并略去。这三版的改动在 CHANGELOG 里都有记录，其后的 1.9.9 是基于它们继续修的，用 1.9.9 即可。
