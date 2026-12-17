@@ -85,6 +85,7 @@ class MapTileView extends View {
     private double camTagLat, camTagLon;
     private boolean camHas;
     private long camLastMs;
+    private long camTagMs;
 
     private float downX, downY;
     private boolean dragging;
@@ -188,6 +189,7 @@ class MapTileView extends View {
         camTagLon = lon;
         camHas = true;
         camLastMs = SystemClock.uptimeMillis();
+        camTagMs = camLastMs;
         if (zoom < 14) {
             zoom = 15;
         }
@@ -196,24 +198,55 @@ class MapTileView extends View {
         return true;
     }
 
-    /** 传入 GPS 原始坐标（WGS-84），内部转成底图用的 GCJ-02 */
+    /** 传入 GPS 原始坐标（WGS-84），内部转成底图用的 GCJ-02。只记目标点，镜头在 onDraw 里按"蓝点出框才跟"走 */
     void setCenter(double la, double lo) {
         if (la == 0 && lo == 0) {
             return;
         }
         double[] gcj = Geo.wgs2gcj(la, lo);
-        // 第一帧或位置一下子跳出去很远（断档重锚）就直接贴过去，其余交给缓动
-        if (!camHas || Geo.distance(lat, lon, gcj[0], gcj[1]) > 1500.0 || !follow) {
+        long nowMs = SystemClock.uptimeMillis();
+        if (!camHas) {
             lat = gcj[0];
             lon = gcj[1];
-            camLastMs = SystemClock.uptimeMillis();
+            camTagLat = gcj[0];
+            camTagLon = gcj[1];
             camHas = true;
+            camLastMs = nowMs;
+            camTagMs = nowMs;
+            invalidate();
+            return;
+        }
+        double jump = Geo.distance(camTagLat, camTagLon, gcj[0], gcj[1]);
+        // 8 秒内一下挪出 1.5 公里：GPS 打偏，不认这个目标，免得整屏先飞过去再飞回来
+        if (jump > 1500.0 && nowMs - camTagMs < 8000L) {
+            return;
+        }
+        // 10 米以内的挪动不进镜头逻辑：蓝点自己挪就行，地图别跟着呼吸
+        if (jump < 10.0) {
+            return;
         }
         camTagLat = gcj[0];
         camTagLon = gcj[1];
+        camTagMs = nowMs;
         if (follow) {
             invalidate();
         }
+    }
+
+    /** 立刻把镜头贴到该点：首帧、点「回到我」、切行程时用，不做缓动 */
+    void setCenterNow(double la, double lo) {
+        if (la == 0 && lo == 0) {
+            return;
+        }
+        double[] gcj = Geo.wgs2gcj(la, lo);
+        lat = gcj[0];
+        lon = gcj[1];
+        camTagLat = gcj[0];
+        camTagLon = gcj[1];
+        camHas = true;
+        camLastMs = SystemClock.uptimeMillis();
+        camTagMs = camLastMs;
+        invalidate();
     }
 
     int getZoom() {
@@ -386,19 +419,35 @@ class MapTileView extends View {
             return;
         }
         boolean tilesOn = mode != 2;
-        // 镜头缓动：每 100 ms 往目标挪一截（220 ms 时间常数），
-        // 定位一秒一跳的时候地图不会整屏瞬移，看上去才像导航
+        // 镜头：原来每一帧都把镜头拖向蓝点，蓝点抖一下地图就整屏抖一下（一抽一抽的来源）。
+        // 现在改成"出框才跟"：蓝点在屏幕中间 40% 的框里随便晃，镜头一动不动；
+        // 晃出框了才往蓝点那边滑，滑到框边就停。真实位移到不了 800 米直接贴过去（断档重锚）。
         long animNow = SystemClock.uptimeMillis();
-        if (follow && camHas) {
-            double gapM = Geo.distance(lat, lon, camTagLat, camTagLon);
-            if (gapM > 1.5) {
-                double dtA = Math.min(0.3, Math.max(0.02, (animNow - camLastMs) / 1000.0));
+        if (follow && camHas && hasSelf) {
+            double t0 = TILE * Math.pow(2, zoom);
+            double sx = (selfMx - normX(lon)) * t0 + w / 2.0;
+            double sy = (selfMy - normY(lat)) * t0 + h / 2.0;
+            double dx = sx - w / 2.0;
+            double dy = sy - h / 2.0;
+            double boxX = w * 0.20, boxY = h * 0.20;
+            if (Math.abs(dx) > boxX || Math.abs(dy) > boxY) {
+                double selfLat = normYToLat(selfMy);
+                double selfLon = selfMx * 360.0 - 180.0;
+                double gapM = Geo.distance(lat, lon, selfLat, selfLon);
+                double dtA = Math.min(0.4, Math.max(0.02, (animNow - camLastMs) / 1000.0));
                 camLastMs = animNow;
-                double k = 1.0 - Math.exp(-dtA / 0.22);
-                lat += (camTagLat - lat) * k;
-                lon += (camTagLon - lon) * k;
-                if (Geo.distance(lat, lon, camTagLat, camTagLon) > 1.5) {
-                    postInvalidateDelayed(100);
+                if (gapM > 800.0) {
+                    lat = selfLat;              // 断档重锚：真跳了，直接贴过去
+                    lon = selfLon;
+                    postInvalidateDelayed(60);
+                } else {
+                    double k = 1.0 - Math.exp(-dtA / 0.28);
+                    double step = Math.min(gapM * k, 40.0);   // 每帧最多走 40 米，不会整屏瞬移
+                    if (gapM > 0.5 && step > 0) {
+                        lat += (selfLat - lat) * (step / gapM);
+                        lon += (selfLon - lon) * (step / gapM);
+                    }
+                    postInvalidateDelayed(60);
                 }
             } else {
                 camLastMs = animNow;

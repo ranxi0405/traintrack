@@ -72,7 +72,7 @@ class ExportUtil {
             }
         }
         // 文件头写清楚这趟的来龙去脉，拿这一份文件就能自检，不用再翻数据库
-        sb.append("# 列车轨迹 1.9.9\n");
+        sb.append("# 列车轨迹 1.9.10\n");
         sb.append("# 行程,").append(trip.name == null ? "" : trip.name).append('\n');
         if (raw) {
             sb.append("# 口径,库里原样存的点（未清洗未补点）\n");

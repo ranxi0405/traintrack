@@ -64,6 +64,7 @@ public class MainActivity extends Activity {
     private double selfLat, selfLon;
     private float selfAcc;
     private boolean selfHas;
+    private long selfTs;
     private LocationManager selfLm;
     private LocationListener selfListener;
     private boolean selfLocating;
@@ -443,12 +444,22 @@ public class MainActivity extends Activity {
         double nl = l.getLatitude();
         double np = l.getLongitude();
         double nacc = l.hasAccuracy() ? l.getAccuracy() : 0f;
+        long nowMs = System.currentTimeMillis();
+        // 基站/WiFi 定位经常偏出几百米，这种点不能拿来挪蓝点，更不能拿来挪镜头
+        if (nacc > 80f) {
+            return;
+        }
         if (!selfHas) {
             selfLat = nl;
             selfLon = np;
         } else {
+            double dm0 = Geo.distance(selfLat, selfLon, nl, np);
+            // 5 秒内跳 300 米以上一定是 GPS 打偏（真实车速到不了），丢掉别让它拽着地图走
+            if (dm0 > 300.0 && nowMs - selfTs < 5000L) {
+                return;
+            }
             // 和记录时同一套逻辑：站着不动就别跟着 GPS 的十几米漂移抽，动了才平滑跟进
-            double dm = Geo.distance(selfLat, selfLon, nl, np);
+            double dm = dm0;
             double lim = Math.max(12.0, Math.min(nacc * 1.2, 40.0));
             float sp = l.hasSpeed() ? l.getSpeed() : -1f;
             boolean still = dm < lim && (sp < 0f || sp < 1.2f);
@@ -459,6 +470,13 @@ public class MainActivity extends Activity {
         }
         selfAcc = (float) nacc;
         selfHas = true;
+        selfTs = nowMs;
+        // 录制中地图只认 RecordService 那一路（它是整条轨迹用的同一个平滑点）。
+        // 原来这里也往地图写一遍，两路各自平滑、互相差几十米，一秒内来回覆盖，
+        // 地图就成了"跳出去又跳回来"的一抽一抽
+        if (RecordService.running) {
+            return;
+        }
         if (map == null) {
             return;
         }
@@ -468,7 +486,7 @@ public class MainActivity extends Activity {
         }
         if (!mapLoadedTrip && !RecordService.running) {
             mapLoadedTrip = true;
-            map.setCenter(selfLat, selfLon);
+            map.setCenterNow(selfLat, selfLon);
             map.setFollow(true);
         }
         if (!RecordService.running && gpsText != null) {
@@ -500,7 +518,7 @@ public class MainActivity extends Activity {
         float llat = sp.getFloat("lastLat", 0f);
         float llon = sp.getFloat("lastLon", 0f);
         if (llat != 0f && llon != 0f) {
-            map.setCenter(llat, llon);
+            map.setCenterNow(llat, llon);
         }
         f.addView(map, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -1466,7 +1484,7 @@ public class MainActivity extends Activity {
         startSelfLocation();
         map.setFollow(true);
         if (selfHas) {
-            map.setCenter(selfLat, selfLon);
+            map.setCenterNow(selfLat, selfLon);
             if (map.getZoom() < 16) {
                 map.zoomIn();
             }
@@ -1654,7 +1672,7 @@ public class MainActivity extends Activity {
             } else if (!mapLoadedTrip) {
                 mapLoadedTrip = true;
                 if (selfHas) {
-                    map.setCenter(selfLat, selfLon);
+                    map.setCenterNow(selfLat, selfLon);
                     map.setFollow(true);
                 } else {
                     List<Trip> trips = db.listTrips();
