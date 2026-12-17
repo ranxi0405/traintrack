@@ -10,15 +10,43 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-/** 生成 1080x1920 的行程分享长图 */
+/** 生成行程分享长图（宽 1080，高度随内容自适应：有停站/分段就往下接表格） */
 class ShareCard {
     static final int W = 1080;
-    static final int H = 1920;
+    /** 没有额外表格时的基础高度；表格每加一行就往上长 54 px */
+    static final int BASE_H = 1920;
+
+    private static final int MAX_STOP_ROWS = 8;
+    private static final int MAX_SEG_ROWS = 8;
+    private static final float ROW_H = 54f;
 
     static Bitmap render(Context ctx, Trip trip, TrackStats st) {
+        TrackDb sdb = new TrackDb(ctx);
+        List<StopRow> stops = new ArrayList<>();
+        try {
+            stops = sdb.listStops(trip.id);
+        } catch (Throwable ignored) {
+        }
+        List<Segment> segs = new ArrayList<>();
+        for (Segment s : st.segments) {
+            if (s.endTs - s.startTs < 20000 && st.segments.size() > 1) {
+                continue;
+            }
+            segs.add(s);
+        }
+        int stopRows = Math.min(MAX_STOP_ROWS, stops.size());
+        int segRows = Math.min(MAX_SEG_ROWS, segs.size());
+        int stopBlock = stopRows > 0 ? (int) (84f + stopRows * ROW_H) : 0;
+        int segBlock = segRows > 0 ? (int) (84f + segRows * ROW_H) : 0;
+        // 高度按"画到哪儿"算，别用 BASE_H 硬加：表格一多，页脚线会压到统计那行字上
+        float baseCursor = 1338f + 330f + 24f;                 // 与下面 chartTop/chartH 的算式保持一致
+        int tablesExtra = (stopBlock > 0 ? stopBlock + 24 : 0) + (segBlock > 0 ? segBlock + 24 : 0);
+        int H = Math.max(BASE_H, (int) (baseCursor + tablesExtra + 210f));
+
         Bitmap bmp = Bitmap.createBitmap(W, H, Bitmap.Config.ARGB_8888);
         Canvas c = new Canvas(bmp);
 
@@ -118,50 +146,107 @@ class ShareCard {
         chart.draw(c);
         c.restore();
 
+        float cursor = chartTop + chartH + 24f;
+
+        // 车站到发时刻表
+        if (stopRows > 0) {
+            c.drawRoundRect(new RectF(64f, cursor, W - 64f, cursor + stopBlock), 28f, 28f, cardBg);
+            p.setColor(Ui.SUB);
+            p.setTextSize(26f);
+            c.drawText("车站到发", 96f, cursor + 44f, p);
+            p.setColor(0xFF4E6480);
+            p.setTextSize(22f);
+            c.drawText("到", 648f, cursor + 44f, p);
+            c.drawText("发", 790f, cursor + 44f, p);
+            c.drawText("停留", 908f, cursor + 44f, p);
+            for (int i = 0; i < stopRows; i++) {
+                StopRow s = stops.get(i);
+                float y = cursor + 84f + i * ROW_H + 34f;
+                String nm = nameOf(sdb, s);
+                if (nm.length() > 7) {
+                    nm = nm.substring(0, 7) + "…";
+                }
+                p.setColor(s.ongoing() ? 0xFFFFA23A : Ui.TEXT);
+                p.setTextSize(26f);
+                p.setTypeface(Typeface.DEFAULT);
+                c.drawText(String.format(Locale.CHINA, "%02d", i + 1), 96f, y, p);
+                c.drawText(nm, 160f, y, p);
+                p.setColor(0xFFB9C9DC);
+                c.drawText(Ui.clockSec(s.arrTs), 630f, y, p);
+                c.drawText(s.ongoing() ? "—" : Ui.clockSec(s.depTs), 782f, y, p);
+                c.drawText(Ui.duration(s.stayMs()), 900f, y, p);
+            }
+            cursor += stopBlock + 24f;
+        }
+
+        // 区间（5 分钟分段）速度表
+        if (segRows > 0) {
+            c.drawRoundRect(new RectF(64f, cursor, W - 64f, cursor + segBlock), 28f, 28f, cardBg);
+            p.setColor(Ui.SUB);
+            p.setTextSize(26f);
+            c.drawText("区间速度", 96f, cursor + 44f, p);
+            p.setColor(0xFF4E6480);
+            p.setTextSize(22f);
+            c.drawText("里程", 600f, cursor + 44f, p);
+            c.drawText("均 / 峰", 800f, cursor + 44f, p);
+            for (int i = 0; i < segRows; i++) {
+                Segment s = segs.get(i);
+                float y = cursor + 84f + i * ROW_H + 34f;
+                p.setColor(Ui.TEXT);
+                p.setTextSize(26f);
+                c.drawText(String.format(Locale.CHINA, "%02d", i + 1), 96f, y, p);
+                p.setColor(0xFFB9C9DC);
+                c.drawText(Ui.clock(s.startTs) + "-" + Ui.clock(s.endTs), 160f, y, p);
+                c.drawText(String.format(Locale.CHINA, "%.1f km", s.distance / 1000.0), 592f, y, p);
+                p.setColor(Ui.ACCENT);
+                c.drawText(String.format(Locale.CHINA, "%.0f / %.0f", s.avgKmh, s.maxKmh), 800f, y, p);
+            }
+            if (segs.size() > segRows) {
+                p.setColor(0xFF4E6480);
+                p.setTextSize(22f);
+                c.drawText(String.format(Locale.CHINA, "共 %d 段，这里列前 %d 段", segs.size(), segRows),
+                        96f, cursor + segBlock - 12f, p);
+            }
+            cursor += segBlock + 24f;
+        }
+
         // 补充信息
-        float infoY = chartTop + chartH + 56f;
         p.setColor(Ui.SUB);
         p.setTextSize(26f);
-        String info = String.format(Locale.CHINA, "轨迹点 %d 个 · 停站 %d 次 · 隧道补点 %d 个",
-                st.points.size(), st.stopCount(), st.interpCount);
-        StringBuilder names = new StringBuilder();
-        TrackDb sdb = new TrackDb(ctx);
-        for (StopEvent e : st.events) {
-            if (e.kind != StopEvent.KIND_STOP) {
-                continue;
-            }
-            String nm = sdb.getStopName(e.lat, e.lon);
-            if (nm != null && nm.length() > 0) {
-                if (names.length() > 0) {
-                    names.append(" · ");
-                }
-                names.append(nm);
-                if (names.length() > 22) {
-                    break;
-                }
-            }
-        }
-        if (names.length() > 0) {
-            info = String.format(Locale.CHINA, "轨迹点 %d 个 · 停站 %d 次 · 经停 %s",
-                    st.points.size(), st.stopCount(), names);
-        }
-        c.drawText(info, 64f, infoY, p);
+        c.drawText(stopRows > 0
+                        ? String.format(Locale.CHINA, "轨迹点 %d 个 · 停站 %d 次 · 区间 %d 段", st.points.size(), stops.size(), segs.size())
+                        : String.format(Locale.CHINA, "轨迹点 %d 个 · 停站 %d 次 · 隧道补点 %d 个",
+                        st.points.size(), st.stopCount(), st.interpCount),
+                64f, cursor + 40f, p);
 
-        // 页脚
+        // 页脚（跟着内容走：cursor 已经是最后一块卡片的下沿）
         Paint foot = new Paint(Paint.ANTI_ALIAS_FLAG);
         foot.setColor(0xFF2A3B56);
         foot.setStrokeWidth(2f);
-        c.drawLine(64f, H - 150f, W - 64f, H - 150f, foot);
+        c.drawLine(64f, cursor + 96f, W - 64f, cursor + 96f, foot);
         p.setColor(0xFF6B7F99);
         p.setTextSize(24f);
-        c.drawText("生成于 " + Ui.dayTime(System.currentTimeMillis()), 64f, H - 104f, p);
+        c.drawText("生成于 " + Ui.dayTime(System.currentTimeMillis()), 64f, cursor + 142f, p);
         p.setColor(0xFF3F5470);
-        c.drawText("列车轨迹 · 火车行程记录", 64f, H - 64f, p);
+        c.drawText("列车轨迹 · 火车行程记录", 64f, cursor + 182f, p);
 
         return bmp;
     }
 
-    private static String trim(String s) {
-        return s.length() > 14 ? s.substring(0, 14) + "…" : s;
+    /** 站名：记录里写的 → 位置网格里认过的 → 本地车站库 → 未命名 */
+    private static String nameOf(TrackDb db, StopRow s) {
+        String nm = s.name == null ? "" : s.name.trim();
+        if (nm.length() > 0) {
+            return nm;
+        }
+        String grid = db.getStopName(s.lat, s.lon);
+        if (grid != null && grid.trim().length() > 0) {
+            return grid.trim();
+        }
+        String lib = db.libStation(s.lat, s.lon);
+        if (lib != null && lib.trim().length() > 0) {
+            return lib.trim();
+        }
+        return "未命名";
     }
 }

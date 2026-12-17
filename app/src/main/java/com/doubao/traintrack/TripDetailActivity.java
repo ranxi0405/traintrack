@@ -182,19 +182,25 @@ public class TripDetailActivity extends Activity {
         chlp.topMargin = dp(14);
         root.addView(chartCard, chlp);
 
-        // 分段
+        // 分段（区间速度表）
         LinearLayout segCard = Ui.card(this);
-        segCard.addView(Ui.tv(this, "5 分钟分段", 12f, Ui.SUB, false));
+        segCard.addView(Ui.tv(this, "区间速度（5 分钟分段）", 12f, Ui.SUB, false));
         LinearLayout segList = new LinearLayout(this);
         segList.setOrientation(LinearLayout.VERTICAL);
         segList.setPadding(0, dp(8), 0, 0);
         segCard.addView(segList);
         int idx = 0;
+        double segDist = 0;
+        float segPeak = 0;
+        long segMs = 0;
         for (Segment s : stats.segments) {
             if (s.endTs - s.startTs < 20000 && stats.segments.size() > 1) {
                 continue;
             }
             idx++;
+            segDist += s.distance;
+            segPeak = Math.max(segPeak, s.maxKmh);
+            segMs += Math.max(0, s.endTs - s.startTs);
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setPadding(0, dp(5), 0, dp(5));
@@ -209,6 +215,13 @@ public class TripDetailActivity extends Activity {
             v.setGravity(Gravity.END);
             row.addView(v, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
             segList.addView(row);
+        }
+        if (idx > 0) {
+            TextView sum = Ui.tv(this, String.format(Locale.CHINA, "合计  %d 段 · %.1f km · 均 %.0f / 峰 %.0f",
+                    idx, segDist / 1000.0, segMs > 0 ? segDist / (segMs / 1000.0) * 3.6 : 0, segPeak),
+                    12f, Ui.SUB, false);
+            sum.setPadding(0, dp(8), 0, dp(2));
+            segList.addView(sum);
         }
         LinearLayout.LayoutParams sglp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         sglp.topMargin = dp(14);
@@ -336,6 +349,10 @@ public class TripDetailActivity extends Activity {
                 String grid = db.getStopName(s.lat, s.lon);
                 name = grid == null ? "" : grid.trim();
             }
+            if (name.length() == 0) {
+                String lib = db.libStation(s.lat, s.lon);
+                name = lib == null ? "" : lib.trim();
+            }
             StopMark mk = i < marks.size() ? marks.get(i) : null;
             boolean station = mk != null && mk.kind == StopMark.KIND_STATION;
             String tag = station ? "车站" : "中途停车";
@@ -375,7 +392,14 @@ public class TripDetailActivity extends Activity {
                         continue;
                     }
                     try {
-                        String nm = GeoName.lookup(s.lat, s.lon);
+                        // 先看本地车站库（离线、瞬时），库里没有才去查地名
+                        String nm = db.libStation(s.lat, s.lon);
+                        if (nm == null) {
+                            nm = "";
+                        }
+                        if (nm.length() == 0) {
+                            nm = GeoName.lookup(s.lat, s.lon);
+                        }
                         if (nm.length() > 0 && db.autoNameStop(s.id, s.lat, s.lon, nm)) {
                             changed = true;
                         }

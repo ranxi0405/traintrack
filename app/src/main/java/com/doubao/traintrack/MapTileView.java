@@ -87,6 +87,11 @@ class MapTileView extends View {
     private long camLastMs;
     private long camTagMs;
 
+    /** 镜头三个旋钮（设置页可调）：跟框半宽占屏比、每帧最大滑动米数、"回到我"用的缩放级别 */
+    private double camFrame = 0.20;
+    private double camStep = 40.0;
+    private int camZoom = 15;
+
     private float downX, downY;
     private boolean dragging;
     private long downTime;
@@ -146,6 +151,29 @@ class MapTileView extends View {
         return follow;
     }
 
+    /**
+     * 设置页那三个旋钮。frameHalf：蓝点出框的判定框半宽（0.12=中间 24%、0.30=中间 60%）；
+     * stepM：镜头每帧最多往蓝点挪多少米；zoomLevel：点「回到我」时至少放大到哪一级。
+     */
+    void setCamParams(double frameHalf, double stepM, int zoomLevel) {
+        camFrame = Math.max(0.05, Math.min(0.45, frameHalf));
+        camStep = Math.max(10.0, Math.min(200.0, stepM));
+        camZoom = Math.max(MINZ, Math.min(MAXZ, zoomLevel));
+        invalidate();
+    }
+
+    double getCamFrame() {
+        return camFrame;
+    }
+
+    double getCamStep() {
+        return camStep;
+    }
+
+    int getCamZoom() {
+        return camZoom;
+    }
+
     /** 更新自身位置，地图上始终画出蓝点（不再依赖是否跟随） */
     void setSelf(double la, double lo, float acc) {
         if (la == 0 && lo == 0) {
@@ -190,8 +218,10 @@ class MapTileView extends View {
         camHas = true;
         camLastMs = SystemClock.uptimeMillis();
         camTagMs = camLastMs;
-        if (zoom < 14) {
-            zoom = 15;
+        // 缩放级别按设置走：选 15 级就落回 15 级。原来只放大不缩小，手动放大过一次以后
+        // 再把设置切回 15 级，点「回到我」看着完全没反应，等于设置项失灵
+        if (zoom != camZoom) {
+            zoom = camZoom;
         }
         follow = true;
         invalidate();
@@ -429,7 +459,7 @@ class MapTileView extends View {
             double sy = (selfMy - normY(lat)) * t0 + h / 2.0;
             double dx = sx - w / 2.0;
             double dy = sy - h / 2.0;
-            double boxX = w * 0.20, boxY = h * 0.20;
+            double boxX = w * camFrame, boxY = h * camFrame;
             if (Math.abs(dx) > boxX || Math.abs(dy) > boxY) {
                 double selfLat = normYToLat(selfMy);
                 double selfLon = selfMx * 360.0 - 180.0;
@@ -442,7 +472,7 @@ class MapTileView extends View {
                     postInvalidateDelayed(60);
                 } else {
                     double k = 1.0 - Math.exp(-dtA / 0.28);
-                    double step = Math.min(gapM * k, 40.0);   // 每帧最多走 40 米，不会整屏瞬移
+                    double step = Math.min(gapM * k, camStep);   // 每帧最多走 camStep 米，不会整屏瞬移
                     if (gapM > 0.5 && step > 0) {
                         lat += (selfLat - lat) * (step / gapM);
                         lon += (selfLon - lon) * (step / gapM);

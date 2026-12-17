@@ -73,6 +73,10 @@ public class MainActivity extends Activity {
     /** 用户在设置里选的量程；实际画表的量程会随车速临时放大，停车后再落回来 */
     private float gaugeBaseMax = 350f;
     private int mapMode = 0;
+    /** 镜头三个旋钮：跟框半宽（屏宽占比）、每帧最大滑动米数、跟随缩放级别 */
+    private double camFrame = 0.20;
+    private double camStep = 40.0;
+    private int camZoom = 15;
     private long lastPosSave = 0;
 
     private final Runnable refresh = new Runnable() {
@@ -113,9 +117,15 @@ public class MainActivity extends Activity {
         gaugeMax = sp.getFloat("gaugeMax", 350f);
         gaugeBaseMax = gaugeMax;
         mapMode = sp.getInt("mapMode", 0);
+        camFrame = sp.getFloat("camFrame", 0.20f);
+        camStep = sp.getFloat("camStep", 40f);
+        camZoom = sp.getInt("camZoom", 15);
 
+        // 车站库先同步读进来：设置页要显示"内置多少个站"，读晚了就是 0
+        StationLib.loadNow(getApplicationContext());
         setContentView(buildRoot());
         requestBasicPermissions();
+
         android.content.IntentFilter ff = new android.content.IntentFilter("com.doubao.traintrack.FIX");
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(fixReceiver, ff, Context.RECEIVER_EXPORTED);
@@ -515,6 +525,7 @@ public class MainActivity extends Activity {
         FrameLayout f = new FrameLayout(this);
         map = new MapTileView(this);
         map.setMode(mapMode);
+        map.setCamParams(camFrame, camStep, camZoom);
         float llat = sp.getFloat("lastLat", 0f);
         float llon = sp.getFloat("lastLon", 0f);
         if (llat != 0f && llon != 0f) {
@@ -1250,6 +1261,53 @@ public class MainActivity extends Activity {
             }
         }));
 
+        // 停站识别：用本地车站库自动起名，还是退回按位置查地名
+        p.addView(sectionTitle("停站识别"));
+        p.addView(segmented(new String[]{"自动认站（离线库）", "只记地名"}, sp.getBoolean("stationLib", true) ? 0 : 1, new OnSelect() {
+            @Override
+            public void onSelect(int index) {
+                sp.edit().putBoolean("stationLib", index == 0).apply();
+            }
+        }));
+        TextView libTip = Ui.tv(this, String.format(Locale.CHINA,
+                "车停下时在本地车站库里找 %.0f 米内最近的站（内置 %d 个客运站，不联网、不上传坐标），"
+                        + "直接起名「信阳站」这种；关掉就退回按位置查地名。", StationLib.RADIUS, StationLib.size()), 12f, Ui.SUB, false);
+        libTip.setPadding(dp(4), dp(8), dp(4), 0);
+        p.addView(libTip);
+
+        p.addView(sectionTitle("地图镜头"));
+        p.addView(segmented(new String[]{"紧凑 24%", "标准 40%", "宽松 60%"},
+                camFrame <= 0.15 ? 0 : (camFrame >= 0.26 ? 2 : 1), new OnSelect() {
+            @Override
+            public void onSelect(int index) {
+                camFrame = index == 0 ? 0.12 : (index == 1 ? 0.20 : 0.30);
+                sp.edit().putFloat("camFrame", (float) camFrame).apply();
+                map.setCamParams(camFrame, camStep, camZoom);
+            }
+        }));
+        p.addView(segmented(new String[]{"每帧 25 m", "每帧 40 m", "每帧 70 m"},
+                camStep <= 30 ? 0 : (camStep >= 55 ? 2 : 1), new OnSelect() {
+            @Override
+            public void onSelect(int index) {
+                camStep = index == 0 ? 25.0 : (index == 1 ? 40.0 : 70.0);
+                sp.edit().putFloat("camStep", (float) camStep).apply();
+                map.setCamParams(camFrame, camStep, camZoom);
+            }
+        }));
+        p.addView(segmented(new String[]{"15 级", "16 级", "17 级"},
+                camZoom <= 15 ? 0 : (camZoom >= 17 ? 2 : 1), new OnSelect() {
+            @Override
+            public void onSelect(int index) {
+                camZoom = index == 0 ? 15 : (index == 1 ? 16 : 17);
+                sp.edit().putInt("camZoom", camZoom).apply();
+                map.setCamParams(camFrame, camStep, camZoom);
+            }
+        }));
+        TextView camTip = Ui.tv(this, "跟框＝蓝点在屏幕中间多大的范围里晃、地图不动；调紧地图更稳，但一挪就是整屏滑一段；"
+                + "放宽看得远，蓝点不容易贴边。每帧米数控制镜头追的速度，越小越柔和、越容易落后。这三项只在录制跟随时生效，手拖地图随时能脱离。", 12f, Ui.SUB, false);
+        camTip.setPadding(dp(4), dp(8), dp(4), 0);
+        p.addView(camTip);
+
         p.addView(sectionTitle("离线底图"));
         LinearLayout offCard = Ui.card(this);
         final TextView offInfo = Ui.tv(this, "", 13f, Ui.TEXT, false);
@@ -1499,6 +1557,7 @@ public class MainActivity extends Activity {
         super.onResume();
         gauge.setMax(gaugeMax);
         map.setMode(mapMode);
+        map.setCamParams(camFrame, camStep, camZoom);
         TileLoader.offlineOnly = sp.getBoolean("offlineOnly", false);
         if (setTag != null) {
             double total = 0;

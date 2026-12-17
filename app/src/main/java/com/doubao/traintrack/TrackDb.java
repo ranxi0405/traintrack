@@ -18,7 +18,11 @@ class TrackDb extends SQLiteOpenHelper {
 
     TrackDb(Context ctx) {
         super(ctx, NAME, null, VERSION);
+        app = ctx;
     }
+
+    /** 留着给本地车站库用（判断"这一停是不是车站"） */
+    private final Context app;
 
     @Override
     public void onCreate(SQLiteDatabase db) {
@@ -280,6 +284,18 @@ class TrackDb extends SQLiteOpenHelper {
         getWritableDatabase().insertWithOnConflict("station", null, v, SQLiteDatabase.CONFLICT_REPLACE);
     }
 
+    /** 本地车站库（内置 3,493 个客运站）350 米内最近站名；没开或没命中返回 null */
+    String libStation(double lat, double lon) {
+        try {
+            if (app != null && !app.getSharedPreferences("tt", 0).getBoolean("stationLib", true)) {
+                return null;
+            }
+            return StationLib.nearest(app, lat, lon);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     /** 800 米内认过的站点名；没有返回 null */
     String nearbyStation(double lat, double lon) {
         ensureStation();
@@ -322,6 +338,9 @@ class TrackDb extends SQLiteOpenHelper {
             m.index = i + 1;
             String nm = s.name == null ? "" : s.name.trim();
             String known = nearbyStation(s.lat, s.lon);
+            if (known == null) {
+                known = libStation(s.lat, s.lon);
+            }
             if (known == null && nm.endsWith("站")) {
                 known = nm;
             }

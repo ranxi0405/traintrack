@@ -120,6 +120,7 @@ static double lastSpeedKmh;
     private int tickCount;
     /** 出行方式：train / car。汽车红绿灯多、停得短，停站判定的窗口要短一些 */
     private String mode = "train";
+    private boolean stationLibOn = true;
     private long stopWinMs = 90000L;
     private double stopOutM = 80.0;
     private double stopOutVM = 25.0;
@@ -196,6 +197,7 @@ static double lastSpeedKmh;
             // 表盘量程只是显示用，别让它决定"多快算假"：高铁/动车 300–350 km/h 必须照常记
             capKmh = Math.max(400, (int) getSharedPreferences("tt", 0).getFloat("gaugeMax", 350f));
             mode = getSharedPreferences("tt", 0).getString("mode", "train");
+            stationLibOn = getSharedPreferences("tt", 0).getBoolean("stationLib", true);
         } catch (Throwable ignored) {
         }
         if ("car".equals(mode)) {
@@ -695,6 +697,16 @@ static double lastSpeedKmh;
                     nm = db.getStopName(p.lat, p.lon);
                 } catch (Throwable ignored) {
                 }
+                // 本地车站库（3,493 个客运站、不联网）：停稳的这一刻就能给出「信阳站」
+                if ((nm == null || nm.trim().length() == 0) && stationLibOn) {
+                    try {
+                        String lib = StationLib.nearest(this, p.lat, p.lon);
+                        if (lib != null) {
+                            nm = lib;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
                 lastStopName = nm == null ? "" : nm;
                 try {
                     stopEvtId = db.addStop(tripId, winTs, p.lat, p.lon, lastStopName);
@@ -713,6 +725,12 @@ static double lastSpeedKmh;
                     try {
                         station = db.nearbyStation(p.lat, p.lon) != null;
                     } catch (Throwable ignored) {
+                    }
+                    if (!station && stationLibOn) {
+                        try {
+                            station = StationLib.nearest(this, p.lat, p.lon) != null;
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
                 lm.kind = station ? StopMark.KIND_STATION : StopMark.KIND_PARK;

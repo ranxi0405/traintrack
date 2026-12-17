@@ -15,7 +15,7 @@ $CLS      = Join-Path $OUT 'classes'
 $DEX      = Join-Path $OUT 'dex'
 $DIST     = Join-Path $ROOT 'dist'
 $KS       = Join-Path $ROOT 'keystore\traintrack.jks'
-$APKNAME  = 'TrainTrack-1.9.9.apk'
+$APKNAME  = 'TrainTrack-1.10.0.apk'
 
 $env:JAVA_HOME = $JDK
 $env:PATH = (Join-Path $JDK 'bin') + ';' + $env:PATH
@@ -38,8 +38,9 @@ Write-Host '== aapt2 link =='
     --java $GEN `
     --min-sdk-version 26 `
     --target-sdk-version 34 `
-    --version-code 1919 `
-    --version-name '1.9.9' `
+    --version-code 110000 `
+    --version-name '1.10.0' `
+    -A (Join-Path $SRC 'assets') `
     (Join-Path $OUT 'res.zip')
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link 失败' }
 
