@@ -1,0 +1,503 @@
+package com.doubao.traintrack;
+
+import android.app.Activity;
+import android.app.ProgressDialog;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.List;
+import java.util.Locale;
+
+/** 行程详情：统计、轨迹、曲线、分段、停靠事件、导出与分享 */
+public class TripDetailActivity extends Activity {
+    private Trip trip;
+    private TrackStats stats;
+    private TrackDb db;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        db = new TrackDb(this);
+        long id = getIntent().getLongExtra("trip_id", -1L);
+        trip = id > 0 ? db.getTrip(id) : null;
+        if (trip == null) {
+            Toast.makeText(this, "行程不存在", Toast.LENGTH_SHORT).show();
+            finish();
+            return;
+        }
+        List<TrackPoint> pts = db.getPoints(trip.id);
+        stats = TrackStats.compute(pts, 5 * 60 * 1000L);
+        // 停站以录制时落库的记录为准（带准确的停车/发车时刻）
+        storedStops = db.listStops(trip.id);
+        if (storedStops.isEmpty()) {
+            // 老行程录制时还没这张表：把轨迹里认出来的停站补落库，之后就都有记录了
+            for (StopEvent e : stats.events) {
+                if (e.kind != StopEvent.KIND_STOP) {
+                    continue;
+                }
+                try {
+                    long sid = db.addStop(trip.id, e.ts, e.lat, e.lon, "");
+                    if (sid > 0) {
+                        db.closeStop(sid, e.ts + e.durationMs);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            storedStops = db.listStops(trip.id);
+        }
+        // 打开详情时按最新清洗规则回写统计，保证列表与详情一致
+        if (!stats.points.isEmpty()) {
+            db.updateTrip(trip.id, stats.points.get(stats.points.size() - 1).ts, stats.distance,
+                    stats.maxKmh / 3.6f, stats.avgKmh / 3.6f, stats.points.size(),
+                    stats.movingMs, storedStops.isEmpty() ? stats.stopCount() : storedStops.size());
+            trip = db.getTrip(trip.id);
+        }
+        setContentView(buildUi());
+        fillStopNames();
+    }
+
+    private int dp(float v) {
+        return Ui.dp(this, v);
+    }
+
+    private View buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(Ui.BG);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(18), dp(18), dp(18), dp(28));
+        scroll.addView(root);
+
+        LinearLayout bar = new LinearLayout(this);
+        bar.setOrientation(LinearLayout.HORIZONTAL);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView back = Ui.tv(this, "‹ 返回", 15f, Ui.ACCENT, false);
+        back.setPadding(0, dp(8), dp(14), dp(8));
+        back.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                finish();
+            }
+        });
+        bar.addView(back);
+        bar.addView(Ui.tv(this, "行程详情", 20f, Ui.TEXT, true), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(bar);
+
+        root.addView(Ui.tv(this, trip.name == null ? "行程" : trip.name, 17f, Ui.TEXT, true));
+        TextView range = Ui.tv(this, Ui.dayTime(trip.startTs) + " — " + Ui.clock(trip.endTs), 12f, Ui.SUB, false);
+        range.setPadding(0, dp(4), 0, dp(10));
+        root.addView(range);
+
+        // 出行方式：当时没记的（老行程）也能在这儿手动定，不用重录
+        final TextView modeLine = Ui.tv(this, modeText(), 12f, Ui.ACCENT, false);
+        modeLine.setPadding(0, 0, 0, dp(10));
+        modeLine.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                pickMode(modeLine);
+            }
+        });
+        root.addView(modeLine);
+
+        // 起终点：从什么位置跑到什么位置（没查到就不占地方）
+        try {
+            Place pl = db.getPlace(trip.id);
+            if (pl.hasName()) {
+                String a = pl.start.length() > 0 ? pl.start : "起点未知";
+                String b = pl.end.length() > 0 ? pl.end : "终点未知";
+                TextView line = Ui.tv(this, a + "  →  " + b, 13f, Ui.TEXT, false);
+                line.setPadding(0, 0, 0, dp(10));
+                root.addView(line);
+            }
+        } catch (Throwable ignored) {
+        }
+
+        // 统计
+        LinearLayout card = Ui.card(this);
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
+        r1.addView(statCell("里程", Ui.km(stats.distance) + " km", true));
+        r1.addView(statCell("用时", Ui.duration(stats.durationMs), true));
+        card.addView(r1);
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
+        r2.setPadding(0, dp(14), 0, 0);
+        r2.addView(statCell("最高速度", Ui.kmh(stats.maxKmh) + " km/h", true));
+        r2.addView(statCell("平均速度", Ui.kmh(stats.movingAvgKmh > 0 ? stats.movingAvgKmh : stats.avgKmh) + " km/h", true));
+        card.addView(r2);
+        LinearLayout r3 = new LinearLayout(this);
+        r3.setOrientation(LinearLayout.HORIZONTAL);
+        r3.setPadding(0, dp(14), 0, 0);
+        r3.addView(statCell("行驶时间", Ui.duration(stats.movingMs), true));
+        r3.addView(statCell("停站次数", String.valueOf(storedStops.isEmpty() ? stats.stopCount() : storedStops.size()), true));
+        card.addView(r3);
+        TextView extra = Ui.tv(this, String.format(Locale.CHINA, "轨迹点 %d · 隧道补点 %d · 丢星段 %d",
+                stats.points.size(), stats.interpCount, stats.gapCount), 11f, Ui.SUB, false);
+        extra.setPadding(0, dp(12), 0, 0);
+        card.addView(extra);
+
+        LinearLayout.LayoutParams clp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.topMargin = dp(14);
+        root.addView(card, clp);
+
+        // 轨迹（带在线底图）
+        LinearLayout mapCard = Ui.card(this);
+        mapCard.setPadding(dp(10), dp(12), dp(10), dp(10));
+        mapCard.addView(Ui.tv(this, "全程轨迹  （可拖动、双指缩放）", 12f, Ui.SUB, false));
+        final MapTileView map = new MapTileView(this);
+        map.setMode(getSharedPreferences("tt", MODE_PRIVATE).getInt("mapMode", 0));
+        map.setNested(true);
+        map.setPoints(stats.points);
+        mapView = map;
+        refreshMarks();
+        mapCard.addView(map, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(320)));
+        map.post(new Runnable() {
+            @Override
+            public void run() {
+                map.fitBounds();
+            }
+        });
+        LinearLayout.LayoutParams mclp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mclp.topMargin = dp(14);
+        root.addView(mapCard, mclp);
+
+        // 曲线
+        LinearLayout chartCard = Ui.card(this);
+        chartCard.addView(Ui.tv(this, "速度曲线", 12f, Ui.SUB, false));
+        SpeedChartView chart = new SpeedChartView(this);
+        chart.setPoints(stats.points);
+        chart.setPeak(stats.maxKmh);
+        chartCard.addView(chart, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(190)));
+        LinearLayout.LayoutParams chlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        chlp.topMargin = dp(14);
+        root.addView(chartCard, chlp);
+
+        // 分段
+        LinearLayout segCard = Ui.card(this);
+        segCard.addView(Ui.tv(this, "5 分钟分段", 12f, Ui.SUB, false));
+        LinearLayout segList = new LinearLayout(this);
+        segList.setOrientation(LinearLayout.VERTICAL);
+        segList.setPadding(0, dp(8), 0, 0);
+        segCard.addView(segList);
+        int idx = 0;
+        for (Segment s : stats.segments) {
+            if (s.endTs - s.startTs < 20000 && stats.segments.size() > 1) {
+                continue;
+            }
+            idx++;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setPadding(0, dp(5), 0, dp(5));
+            TextView t = Ui.tv(this, String.format(Locale.CHINA, "%02d  %s-%s", idx,
+                    Ui.clock(s.startTs), Ui.clock(s.endTs)), 12f, Ui.SUB, false);
+            t.setTypeface(android.graphics.Typeface.MONOSPACE);
+            row.addView(t, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+            TextView d = Ui.tv(this, String.format(Locale.CHINA, "%.1f km", s.distance / 1000.0), 12f, Ui.TEXT, false);
+            d.setGravity(Gravity.CENTER);
+            row.addView(d, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView v = Ui.tv(this, String.format(Locale.CHINA, "均 %.0f / 峰 %.0f", s.avgKmh, s.maxKmh), 12f, Ui.ACCENT, false);
+            v.setGravity(Gravity.END);
+            row.addView(v, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f));
+            segList.addView(row);
+        }
+        LinearLayout.LayoutParams sglp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sglp.topMargin = dp(14);
+        root.addView(segCard, sglp);
+
+        // 停站（按位置自动起名，点一下可改）
+        if (!storedStops.isEmpty()) {
+            LinearLayout evCard = Ui.card(this);
+            evCard.addView(Ui.tv(this, "停站  （蓝＝车站 / 橙＝中途停车，点一下可改）", 12f, Ui.SUB, false));
+            LinearLayout evList = new LinearLayout(this);
+            evList.setOrientation(LinearLayout.VERTICAL);
+            evList.setPadding(0, dp(6), 0, 0);
+            evCard.addView(evList);
+            stopList = evList;
+            renderStops();
+            LinearLayout.LayoutParams evlp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            evlp.topMargin = dp(14);
+            root.addView(evCard, evlp);
+        }
+
+        // 操作按钮
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btn(btns, "GPX", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                doGpx();
+            }
+        });
+        btn(btns, "CSV", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                doCsv();
+            }
+        });
+        btn(btns, "分享长图", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                doShare();
+            }
+        });
+        LinearLayout.LayoutParams blp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+        blp.topMargin = dp(18);
+        root.addView(btns, blp);
+
+        return scroll;
+    }
+
+    private String modeText() {
+        Place pl = db.getPlace(trip.id);
+        if ("train".equals(pl.mode)) {
+            return "出行方式：火车  ·  点此修改";
+        }
+        if ("car".equals(pl.mode)) {
+            return "出行方式：汽车  ·  点此修改";
+        }
+        return "出行方式：未标注  ·  点此选择";
+    }
+
+    private void pickMode(final TextView line) {
+        final String[] labels = {"火车", "汽车", "不标注"};
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("出行方式")
+                .setItems(labels, new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int which) {
+                        db.setPlace(trip.id, which == 0 ? "train" : (which == 1 ? "car" : ""), null, null);
+                        line.setText(modeText());
+                        // 出行方式一改，停站的车站/中途停车判定和地图标点立刻跟着变
+                        renderStops();
+                        refreshMarks();
+                    }
+                }).show();
+    }
+
+    private LinearLayout statCell(String label, String value, boolean weight) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setLayoutParams(Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        c.addView(Ui.tv(this, label, 11f, Ui.SUB, false));
+        TextView v = Ui.tv(this, value, 18f, Ui.TEXT, true);
+        v.setPadding(0, dp(3), 0, 0);
+        c.addView(v);
+        return c;
+    }
+
+    private LinearLayout stopList;
+    private MapTileView mapView;
+    private List<StopRow> storedStops = new java.util.ArrayList<>();
+
+    /** 把停站标点推给地图（车站蓝、中途停车橙） */
+    private void refreshMarks() {
+        if (mapView == null) {
+            return;
+        }
+        mapView.setStops(db.marks(trip.id, db.getPlace(trip.id).mode));
+    }
+
+    /** 停站列表：有名就显示名字（自动起的名也能改），没名才标「车站 / 中途停车」 */
+    private void renderStops() {
+        if (stopList == null) {
+            return;
+        }
+        stopList.removeAllViews();
+        List<StopMark> marks = db.marks(trip.id, db.getPlace(trip.id).mode);
+        String[] circle = {"①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"};
+        for (int i = 0; i < storedStops.size(); i++) {
+            final StopRow s = storedStops.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setPadding(0, dp(6), 0, dp(6));
+
+            String idx = i < circle.length ? circle[i] : String.valueOf(i + 1);
+            long stay = s.stayMs();
+            String headText = s.ongoing()
+                    ? String.format(Locale.CHINA, "%s %s 停 · 停 %s", idx, Ui.clockSec(s.arrTs), Ui.duration(stay))
+                    : String.format(Locale.CHINA, "%s %s 停 → %s 发 · 停 %s", idx,
+                    Ui.clockSec(s.arrTs), Ui.clockSec(s.depTs), Ui.duration(stay));
+            TextView head = Ui.tv(this, headText, 13f, Ui.TEXT, true);
+            head.setTypeface(android.graphics.Typeface.MONOSPACE);
+            row.addView(head);
+
+            String name = s.name == null ? "" : s.name.trim();
+            if (name.length() == 0) {
+                String grid = db.getStopName(s.lat, s.lon);
+                name = grid == null ? "" : grid.trim();
+            }
+            StopMark mk = i < marks.size() ? marks.get(i) : null;
+            boolean station = mk != null && mk.kind == StopMark.KIND_STATION;
+            String tag = station ? "车站" : "中途停车";
+            String sub;
+            if (name.length() > 0) {
+                sub = tag + " · " + name + "  ·  点此改名";
+            } else if (station) {
+                sub = tag + " · 未命名，点此命名";
+            } else {
+                sub = tag + " · 附近没有站，点此命名";
+            }
+            TextView nm = Ui.tv(this, sub, 12f, station ? 0xFF4FB8FF : 0xFFFFA23A, false);
+            nm.setPadding(0, dp(3), 0, 0);
+            row.addView(nm);
+
+            row.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    askStopName(s);
+                }
+            });
+            stopList.addView(row);
+        }
+    }
+
+    /** 打开详情就顺手把没名字的停站按位置补上，免得用户一条条自己敲 */
+    private void fillStopNames() {
+        if (storedStops.isEmpty()) {
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                boolean changed = false;
+                for (StopRow s : storedStops) {
+                    if (s.name != null && s.name.trim().length() > 0) {
+                        continue;
+                    }
+                    try {
+                        String nm = GeoName.lookup(s.lat, s.lon);
+                        if (nm.length() > 0 && db.autoNameStop(s.id, s.lat, s.lon, nm)) {
+                            changed = true;
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (!changed) {
+                    return;
+                }
+                final List<StopRow> fresh = db.listStops(trip.id);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        storedStops = fresh;
+                        renderStops();
+                    }
+                });
+            }
+        }, "tt-stopfill").start();
+    }
+
+    private void askStopName(final StopRow s) {
+        final android.widget.EditText input = new android.widget.EditText(this);
+        input.setHint("例如：信阳站 / 潢川站");
+        input.setSingleLine(true);
+        String old = s.name == null ? "" : s.name.trim();
+        if (old.length() == 0) {
+            String grid = db.getStopName(s.lat, s.lon);
+            old = grid == null ? "" : grid.trim();
+        }
+        if (old.length() > 0) {
+            input.setText(old);
+            input.setSelection(old.length());
+        }
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(String.format(Locale.CHINA, "%s 停车处命名", Ui.clockSec(s.arrTs)))
+                .setView(input)
+                .setNegativeButton("取消", null)
+                .setNeutralButton("清除", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        db.nameStop(s, "");
+                        s.name = "";
+                        renderStops();
+                        refreshMarks();
+                    }
+                })
+                .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        String v = input.getText().toString().trim();
+                        // 原样存：叫"信阳东站"就记住这是个车站，叫"工业大道"就是路名，不硬补"站"字
+                        db.nameStop(s, v);
+                        s.name = v;
+                        renderStops();
+                        refreshMarks();
+                    }
+                }).show();
+    }
+
+    private void btn(LinearLayout parent, String text, View.OnClickListener l) {        TextView t = Ui.tv(this, text, 14f, Ui.ACCENT, true);
+        t.setGravity(Gravity.CENTER);
+        t.setBackground(Ui.roundStroke(0xFF152238, dp(14), 0xFF2A3B56, dp(1)));
+        LinearLayout.LayoutParams lp = Ui.lp(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+        lp.rightMargin = dp(8);
+        t.setLayoutParams(lp);
+        t.setOnClickListener(l);
+        parent.addView(t);
+    }
+
+    private void doGpx() {
+        ExportUtil.Result r = ExportUtil.exportGpx(this, trip, stats.points);
+        if (r.ok) {
+            Toast.makeText(this, "已导出：" + r.display, Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(this, "导出失败：" + r.error, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void doCsv() {
+        // 导出库里原样的点：清洗后的点会掩盖数据本身的毛病，出问题不好查
+        List<TrackPoint> raw = null;
+        try {
+            raw = db.getPoints(trip.id);
+        } catch (Throwable ignored) {
+        }
+        List<TrackPoint> use = (raw == null || raw.size() < 2) ? stats.points : raw;
+        ExportUtil.Result r = ExportUtil.exportCsv(this, trip, use, storedStops, use == raw);
+        if (r.ok) {
+            Toast.makeText(this, "已导出：" + r.display, Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(this, "导出失败：" + r.error, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void doShare() {
+        final ProgressDialog pd = new ProgressDialog(this);
+        pd.setMessage("正在生成长图…");
+        pd.show();
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final Bitmap bmp = ShareCard.render(TripDetailActivity.this, trip, stats);
+                final ExportUtil.Result r = ExportUtil.saveShareImage(TripDetailActivity.this, bmp, trip);
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            pd.dismiss();
+                        } catch (Exception ignored) {
+                        }
+                        if (r.ok && r.uri != null) {
+                            ExportUtil.shareImage(TripDetailActivity.this, r.uri,
+                                    trip.name + " · 里程 " + Ui.km(stats.distance) + " km · 最高 "
+                                            + Ui.kmh(stats.maxKmh) + " km/h");
+                        } else {
+                            Toast.makeText(TripDetailActivity.this, "生成失败：" + r.error, Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+}

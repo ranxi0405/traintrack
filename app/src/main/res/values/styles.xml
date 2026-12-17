@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#0B1220</item>
+        <item name="android:colorPrimaryDark">#0B1220</item>
+        <item name="android:colorAccent">#4CC2FF</item>
+        <item name="android:windowBackground">#0B1220</item>
+        <item name="android:statusBarColor">#0B1220</item>
+        <item name="android:navigationBarColor">#0B1220</item>
+        <item name="android:textColorPrimary">#E8EEF7</item>
+        <item name="android:textColorSecondary">#8FA3BF</item>
+        <item name="android:datePickerDialogTheme">@android:style/Theme.Material.Dialog</item>
+    </style>
+</resources>

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 车身 -->
+    <path
+        android:fillColor="#4CC2FF"
+        android:pathData="M40,26 h28 a10,10 0 0 1 10,10 v30 a10,10 0 0 1 -10,10 h-28 a10,10 0 0 1 -10,-10 v-30 a10,10 0 0 1 10,-10 z" />
+
+    <!-- 车窗 -->
+    <path
+        android:fillColor="#0B1220"
+        android:pathData="M42,34 h24 a5,5 0 0 1 5,5 v12 a5,5 0 0 1 -5,5 h-24 a5,5 0 0 1 -5,-5 v-12 a5,5 0 0 1 5,-5 z" />
+
+    <!-- 车灯 -->
+    <path
+        android:fillColor="#FFD54F"
+        android:pathData="M54,66 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0" />
+
+    <!-- 轨道 -->
+    <path
+        android:fillColor="#8FA3BF"
+        android:pathData="M34,82 h40 v3 h-40 z" />
+    <path
+        android:fillColor="#8FA3BF"
+        android:pathData="M34,87 h40 v3 h-40 z" />
+</vector>

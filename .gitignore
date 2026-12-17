@@ -1,0 +1,15 @@
+# 构建产物
+build/
+dist/
+*.idsig
+*.apk.idsig
+
+# 本机截图与真实行程导出（不进仓库）
+shots/
+*.csv.bak
+traintrack_*.csv
+
+# 工具产出
+tools/out/
+tools/sample/
+__pycache__/

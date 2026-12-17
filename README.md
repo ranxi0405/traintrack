@@ -1,0 +1,94 @@
+# 列车轨迹（TrainTrack）
+
+一个自己用的 Android 行程记录 App：**记录火车 / 汽车的真实轨迹、速度、停站**，把轨迹画在真实地图上，底图可以提前下到手机里离线看。全程本机运行，不联网上传任何行程。
+
+- 包名：`com.doubao.traintrack`
+- 适配：Android 8.0（API 26）及以上，目标 API 34，无需 ROOT
+- 形态：单 APK，纯 Java，**不用 Gradle**，一个 `build.ps1` 直调 aapt2 / javac / d8 / zipalign / apksigner 出包
+- 体积：约 0.24–0.57 MB
+- 版本归档：`releases/` 里从 1.0 到 1.9.9 的全部安装包，`releases/src/` 是对应版本的源码压缩包
+
+## 功能
+
+**记录**
+- 前台服务常驻记录，走 `FusedLocation`/`LocationManager`，定位点带精度过滤、跳点识别、断档重锚
+- 三连跳不在原轨迹上硬连，改成"断档 + 重新锚定"，避免画出一条没走过的直线
+- 隧道 / 山区丢星 5–180 秒按 2 秒间隔线性补点，补点在地图上用灰色虚线标出来，不冒充真实轨迹
+- 停站自动判定：位移窗口（火车 90 秒 / 80 米，汽车 30 秒 / 60 米）内一直在原地即记一次停站，走出阈值算发车
+
+**速度**
+- 速度不直接用 GPS 报的瞬时值：逐帧位移速度在 ±7 秒窗口里取**中值**，再正反两遍低通 + 三点加权。单帧飘出去几百米也进不了曲线
+- 最高速要"撑得住 4 秒"（最近四帧最小值），分段峰与总峰走同一条口径，不会出现"顶部 220、分段 304"这种自相矛盾
+- 表盘按车速自动升档 160 → 250 → 350 → 420 → 520
+
+**地图**
+- 自绘瓦片地图（高德矢量 / 卫星），支持拖动、双指缩放、跟随
+- 整条轨迹按像素抽稀后用中点二次曲线画顺，最近走过的一段高亮
+- **停站标点**：选了「火车」，停站就判定为**车站**（蓝点）；附近没有站点（汽车模式 / 未标注）判定为**中途停车**（橙点）。点一下弹卡片：几点到、停了多久、几点开。录制中实时打点，打开历史详情同样能看到，在历史里改出行方式会立刻重判
+- 站名没有可用的免费接口（高德 regeo 不返回 POI，Overpass / Nominatim 长期 503），所以站点靠本地记忆：给某个停站起个「XX站」的名字，之后停在同一处（800 米内）就自动认成那个站
+
+**历史与导出**
+- 历史列表一次性重算回写统计值；卡片右上角筹码标「火车 / 汽车 / 标方式」，长按有菜单（设方式、重命名、删除）
+- 详情页：统计卡、全程轨迹、速度曲线、5 分钟分段、停站列表（到站 / 停留 / 发车 + 站位判定）
+- 导出 GPX、CSV（CSV 导库里原始点，不做清洗，方便自己复核算法）、分享长图
+
+## 目录
+
+```
+app/                      App 源码（Android 工程，无 Gradle）
+  src/main/java/com/doubao/traintrack/   20 个类，见下
+  src/main/res/                          布局与图标
+build.ps1                 构建脚本（Windows + JDK17 + build-tools 34）
+tools/harness/            离线复核工具：拿 CSV 跑线上同一份 TrackStats
+  TT.java                 控制台自检：里程 / 最高速 / 曲线抖动
+  Curve.java              CSV → PNG，按 App 同一套窗口算法画曲线
+  Diag.java               静止段统计
+  Dump.java               指定下标区间逐点打印
+tools/gen_sample.py       生成"模拟行程"CSV（示例数据都由它产生）
+tools/mkbad*.py           在真实/模拟数据里注入坏点、瞬移、丢星，验证抗噪
+sample-data/              模拟行程 CSV（虚构坐标，不是任何人的真实行程）
+releases/                 1.0 → 1.9.9 各版本 APK
+releases/src/             各版本源码压缩包
+```
+
+主要类：`RecordService`（录制与停站判定）、`TrackStats`（清洗、补点、速度、分段、停站）、`MapTileView`（自绘地图）、`SpeedChartView`（速度曲线）、`TrackDb`（SQLite）、`HistoryActivity` / `TripDetailActivity` / `MainActivity`（界面）、`ExportUtil` / `ShareCard`（导出与分享长图）、`GeoName`（逆地理）、`TileLoader` / `OfflineService` / `OfflineTiles`（在线与离线底图）。
+
+## 构建
+
+需要 Windows + JDK 17 + Android build-tools 34（aapt2 / d8 / zipalign / apksigner）。改 `build.ps1` 顶部的 `$JDK`、`$SDK`、`$ROOT` 三个路径，然后：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+产物在 `dist\TrainTrack-<版本>.apk`。签名为项目自签（`keystore/traintrack.jks` 自行生成），装的时候允许「未知来源」即可，同签名可覆盖升级。
+
+## 离线复核
+
+```powershell
+# 编译复核工具（要带上 Model.java、TrackStats.java 一起编）
+javac -encoding UTF-8 -d tools\out app\src\main\java\com\doubao\traintrack\Model.java `
+      app\src\main\java\com\doubao\traintrack\TrackStats.java tools\harness\com\doubao\traintrack\TT.java
+
+# 跑一遍
+java -Dfile.encoding=UTF-8 -cp tools\out com.doubao.traintrack.TT sample-data\sample_car_bad.csv
+```
+
+`sample-data/sample_car_bad.csv` 是故意做坏的样本：每 400 帧插一帧"1 秒飘 300 米"的坏点，再挖掉 90 秒丢星。跑出来最高速仍是 95 km/h，相邻帧跳变超 20 km/h 的帧为 0，说明抗噪没被这些坏点带偏。
+
+## 关于数据
+
+- 仓库里**没有任何真实行程数据**。`sample-data/` 的三份 CSV 由 `tools/gen_sample.py` 生成，坐标是一条虚构走廊（30.5N 110.5E 一带），和任何人的实际出行无关
+- App 的行程、轨迹点、停站、站名全部存在手机本地 SQLite（`/data/data/com.doubao.traintrack/databases/traintrack.db`），不上传
+- 逆地理只用无 key 的公开接口取「市 + 区县 + 最近道路」，不涉及账号
+- 仓库里的安装包用的是中性图标重打的版本，与应用作者本机自用的包功能一致
+
+## 已知限制
+
+- 站名只能给到「市 + 区县 + 道路」，站名要手动起一次，之后同位置自动沿用
+- 长期静止（例如一次停 40 分钟）会在速度曲线上留下真实的谷，这不是算法抖动
+- 底图来自公开瓦片服务，量大时可能被限速；离线页可以提前把线路上的一片下到本地
+
+## 版本
+
+见 [CHANGELOG.md](CHANGELOG.md)。
