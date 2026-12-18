@@ -159,6 +159,17 @@ class TrackDb extends SQLiteOpenHelper {
         return getWritableDatabase().insert("stop_evt", null, v);
     }
 
+    /** 同一站连着停：把刚才收口的那条重新打开（dep_ts 归零），别在列表里裂成两条 */
+    void reopenStop(long id) {
+        if (id <= 0) {
+            return;
+        }
+        ensureStopEvt();
+        ContentValues v = new ContentValues();
+        v.put("dep_ts", 0L);
+        getWritableDatabase().update("stop_evt", v, "_id=?", new String[]{String.valueOf(id)});
+    }
+
     void closeStop(long id, long depTs) {
         if (id <= 0) {
             return;

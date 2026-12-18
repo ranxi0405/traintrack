@@ -214,6 +214,34 @@ class TrackStats {
             kept.get(i).speed = fin[i] / 3.6f;
         }
 
+        // 3.5 低速兜底：手机 GPS 在 8 km/h 以下基本报 0，逐帧位移又被 ±5 米噪声吃掉，
+        // 于是"车在溜、人在走，仪表盘一直 0"。低速段改用 16 秒窗口的累计位移判：
+        // 5 km/h 走 16 秒 = 22 米，噪声摊薄后看得清；真停车 16 秒内挪不出 2.5 km/h 的量，仍旧是 0。
+        for (int i = 0; i < n; i++) {
+            TrackPoint c = kept.get(i);
+            int j0 = i;
+            int j1 = i;
+            while (j0 > 0 && c.ts - kept.get(j0 - 1).ts <= 8000L) {
+                j0--;
+            }
+            while (j1 < n - 1 && kept.get(j1 + 1).ts - c.ts <= 8000L) {
+                j1++;
+            }
+            long span = kept.get(j1).ts - kept.get(j0).ts;
+            if (span < 6000L) {
+                continue;
+            }
+            double d = Geo.distance(kept.get(j0).lat, kept.get(j0).lon, kept.get(j1).lat, kept.get(j1).lon);
+            float win = (float) (d / (span / 1000.0) * 3.6);
+            float cur = c.kmh();
+            if (cur >= 12f || win < 2.5f || win > 12f) {
+                continue;
+            }
+            if (win > cur) {
+                c.speed = win / 3.6f;
+            }
+        }
+
         // 4. 隧道 / 山区丢星补点（5 秒 ~ 180 秒的断档按 2 秒间隔线性插值）
         ArrayList<TrackPoint> pts = new ArrayList<>();
         pts.add(kept.get(0));
@@ -222,7 +250,11 @@ class TrackStats {
             TrackPoint cur = kept.get(i);
             long dt = cur.ts - prev.ts;
             boolean moving = prev.kmh() > 3f || cur.kmh() > 3f;
-            if (dt > 5000 && dt <= 180000 && moving && !cur.gap) {
+            // 断档重锚的那一跨也补：两头都在正常跑（>20 km/h）就按匀速插值，
+            // 图上不再留一段直连空档，里程也照算（武昌→岳阳 05:36 那段 132 秒 / 4.1 km 就是这样）。
+            // 两头只要有一头是停着或慢走，说明这段可能真停过，不补，免得把停车画成行车。
+            boolean bridge = !cur.gap || (dt <= 180000L && prev.kmh() > 20f && cur.kmh() > 20f);
+            if (dt > 5000 && dt <= 180000 && moving && bridge) {
                 s.gapCount++;
                 int steps = (int) Math.ceil(dt / 2000.0);
                 double dLat = cur.lat - prev.lat;
@@ -314,9 +346,15 @@ class TrackStats {
         }
         s.distance = dist;
         s.movingMs = moving;
-        s.maxKmh = maxK;
+        // 车型物理上限：国内载客列车最高 350（京沪复兴号），汽车也不会更高。
+        // 旧档案（1.10.0 那代）里 402.9 这种坏帧，回看时也就被压在 350，不再当成"最高速"往外报。
+        s.maxKmh = Math.min(350f, maxK);
         s.avgKmh = s.durationMs > 0 ? (float) (dist / (s.durationMs / 1000.0) * 3.6) : 0f;
         s.movingAvgKmh = moving > 0 ? (float) (dist / (moving / 1000.0) * 3.6) : 0f;
+        // 平均按位移累计算、峰值按帧算：偶尔峰值少了一帧，屏幕上就会出现"平均 > 最高"这种自相矛盾
+        if (s.movingAvgKmh > s.maxKmh) {
+            s.maxKmh = Math.min(350f, s.movingAvgKmh);
+        }
 
         // 6. 分段（默认 5 分钟）
         Segment seg = new Segment();
@@ -396,6 +434,38 @@ class TrackStats {
                 e.lat = pts.get(stopIdx).lat;
                 e.lon = pts.get(stopIdx).lon;
                 s.events.add(e);
+            }
+        }
+
+        // 7.5 站台上下车走动会被当成"发车"，人回到车厢又停在同一处：
+        // 同一位置 5 分钟内二次停车，其实就是一次停站，并成一条（否则一趟车会报出两次停站）
+        for (int i = 0; i + 2 < s.events.size(); i++) {
+            StopEvent a = s.events.get(i);
+            if (a.kind != StopEvent.KIND_STOP) {
+                continue;
+            }
+            StopEvent dep = s.events.get(i + 1);
+            if (dep.kind != StopEvent.KIND_DEPART) {
+                continue;
+            }
+            StopEvent b = s.events.get(i + 2);
+            if (b.kind != StopEvent.KIND_STOP) {
+                continue;
+            }
+            long gapMs = b.ts - dep.ts;
+            double dm = Geo.distance(a.lat, a.lon, b.lat, b.lon);
+            if (gapMs <= 300000L && dm <= 350.0) {
+                if (i + 3 < s.events.size() && s.events.get(i + 3).kind == StopEvent.KIND_DEPART) {
+                    dep.ts = s.events.get(i + 3).ts;
+                    s.events.remove(i + 3);
+                    s.events.remove(i + 2);
+                    a.durationMs = dep.ts - a.ts;
+                } else {
+                    s.events.remove(i + 2);
+                    s.events.remove(i + 1);
+                    a.durationMs = Math.max(0, t1 - a.ts);
+                }
+                i--;
             }
         }
 

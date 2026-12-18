@@ -102,6 +102,16 @@ class Ui {
         return String.format(Locale.CHINA, "%.0f", v);
     }
 
+    /** 带单位的速度文字：10 km/h 以下留一位小数，别把 3 km/h 写成 0 */
+    static String kmhText(float v) {
+        if (v > 400f) {
+            return "—";
+        }
+        return v < 9.95f
+                ? String.format(Locale.CHINA, "%.1f km/h", v)
+                : String.format(Locale.CHINA, "%.0f km/h", v);
+    }
+
     static String clock(long ts) {
         return new SimpleDateFormat("HH:mm", Locale.CHINA).format(new Date(ts));
     }

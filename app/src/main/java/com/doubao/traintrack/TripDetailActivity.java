@@ -15,6 +15,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -23,11 +24,25 @@ public class TripDetailActivity extends Activity {
     private Trip trip;
     private TrackStats stats;
     private TrackDb db;
+    private boolean justNow;                 // 刚从"结束"跳进来：标题写"本次行程"
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        FloatingSpeed.onActivityStart(this);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        FloatingSpeed.onActivityStop();
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         db = new TrackDb(this);
+        justNow = getIntent().getBooleanExtra("just", false);
         long id = getIntent().getLongExtra("trip_id", -1L);
         trip = id > 0 ? db.getTrip(id) : null;
         if (trip == null) {
@@ -90,7 +105,8 @@ public class TripDetailActivity extends Activity {
             }
         });
         bar.addView(back);
-        bar.addView(Ui.tv(this, "行程详情", 20f, Ui.TEXT, true), Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        bar.addView(Ui.tv(this, justNow ? "本次行程" : "行程详情", 20f, Ui.TEXT, true),
+                Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         root.addView(bar);
 
         root.addView(Ui.tv(this, trip.name == null ? "行程" : trip.name, 17f, Ui.TEXT, true));
@@ -112,15 +128,47 @@ public class TripDetailActivity extends Activity {
         // 起终点：从什么位置跑到什么位置（没查到就不占地方）
         try {
             Place pl = db.getPlace(trip.id);
-            if (pl.hasName()) {
-                String a = pl.start.length() > 0 ? pl.start : "起点未知";
-                String b = pl.end.length() > 0 ? pl.end : "终点未知";
-                TextView line = Ui.tv(this, a + "  →  " + b, 13f, Ui.TEXT, false);
-                line.setPadding(0, 0, 0, dp(10));
+            String a = pl.start == null ? "" : pl.start.trim();
+            String b = pl.end == null ? "" : pl.end.trim();
+            if (a.length() == 0 || b.length() == 0) {
+                // 库里没地名（离线录的）：用离线车站库把首末点认成"XX站"，火车才认
+                if ("train".equals(pl.mode) && !stats.points.isEmpty()) {
+                    TrackPoint f = stats.points.get(0);
+                    TrackPoint l = stats.points.get(stats.points.size() - 1);
+                    if (a.length() == 0) {
+                        a = StationLib.nearest(this, f.lat, f.lon, 1000.0);
+                    }
+                    if (b.length() == 0) {
+                        b = StationLib.nearest(this, l.lat, l.lon, 1000.0);
+                    }
+                }
+            }
+            if (a.length() > 0 || b.length() > 0) {
+                TextView line = Ui.tv(this,
+                        (a.length() > 0 ? a : "起点未知") + "  →  " + (b.length() > 0 ? b : "终点未知"),
+                        15f, Ui.ACCENT, true);
+                line.setPadding(0, 0, 0, dp(4));
                 root.addView(line);
+            }
+            if (a.length() > 0 && b.length() > 0 && a.equals(b)) {
+                root.addView(Ui.tv(this, "起点与终点是同一站，可能这趟只绕了一小段", 11f, Ui.SUB, false));
             }
         } catch (Throwable ignored) {
         }
+
+        // 途经站点：火车才有意义，后台算，算完才显示，没占到地方
+        passedCard = Ui.card(this);
+        passedCard.setVisibility(View.GONE);
+        passedCard.addView(Ui.tv(this, "途经站点  （高速通过、没停车的）", 12f, Ui.SUB, false));
+        passedList = new LinearLayout(this);
+        passedList.setOrientation(LinearLayout.VERTICAL);
+        passedList.setPadding(0, dp(6), 0, 0);
+        passedCard.addView(passedList);
+        LinearLayout.LayoutParams pclp = Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        pclp.topMargin = dp(12);
+        root.addView(passedCard, pclp);
+        fillPassedStations();
 
         // 统计
         LinearLayout card = Ui.card(this);
@@ -311,6 +359,83 @@ public class TripDetailActivity extends Activity {
     private LinearLayout stopList;
     private MapTileView mapView;
     private List<StopRow> storedStops = new java.util.ArrayList<>();
+    private LinearLayout passedCard;
+    private LinearLayout passedList;
+
+    /**
+     * 途经站点：沿着轨迹每 2 秒看一眼，速度 >20 km/h 且在车站 900 米内，就算"经过这一站"。
+     * 停下来的站不算（那种已经在停站清单里，有到发时刻）。纯离线车站库，不联网。
+     */
+    private void fillPassedStations() {
+        if (passedCard == null) {
+            return;
+        }
+        final Place pl = db.getPlace(trip.id);
+        if (!"train".equals(pl.mode)) {
+            return;                       // 汽车行程没有"途经车站"这回事
+        }
+        final List<TrackPoint> pts = stats.points;
+        if (pts == null || pts.size() < 5) {
+            return;
+        }
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                final ArrayList<String> names = new ArrayList<>();
+                final ArrayList<Long> times = new ArrayList<>();
+                long lastCheck = 0L;
+                try {
+                    for (int i = 0; i < pts.size(); i++) {
+                        TrackPoint p = pts.get(i);
+                        if (lastCheck > 0 && p.ts - lastCheck < 2000L) {
+                            continue;
+                        }
+                        lastCheck = p.ts;
+                        if (p.kmh() < 20f) {
+                            continue;         // 停着的站留给停站清单
+                        }
+                        String nm = StationLib.nearest(TripDetailActivity.this, p.lat, p.lon, 900.0);
+                        if (nm == null || nm.length() == 0) {
+                            continue;
+                        }
+                        if (names.contains(nm)) {
+                            continue;
+                        }
+                        names.add(nm);
+                        times.add(p.ts);
+                        if (names.size() >= 28) {
+                            break;
+                        }
+                    }
+                } catch (Throwable ignored) {
+                }
+                android.util.Log.i("TT", "passed stations n=" + names.size());
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (names.isEmpty() || isFinishing()) {
+                            return;
+                        }
+                        StringBuilder sb = new StringBuilder();
+                        for (int i = 0; i < names.size(); i++) {
+                            if (i > 0) {
+                                sb.append(" · ");
+                            }
+                            sb.append(names.get(i)).append(' ').append(Ui.clock(times.get(i)));
+                        }
+                        TextView all = Ui.tv(TripDetailActivity.this,
+                                String.format(Locale.CHINA, "全程途经 %d 站（按通过时刻）", names.size()), 12f, Ui.TEXT, true);
+                        passedList.addView(all);
+                        TextView line = Ui.tv(TripDetailActivity.this, sb.toString(), 12f, Ui.ACCENT, false);
+                        line.setPadding(0, dp(4), 0, 0);
+                        line.setLineSpacing(dp(4), 1f);
+                        passedList.addView(line);
+                        passedCard.setVisibility(View.VISIBLE);
+                    }
+                });
+            }
+        }, "tt-passed").start();
+    }
 
     /** 把停站标点推给地图（车站蓝、中途停车橙） */
     private void refreshMarks() {

@@ -180,6 +180,12 @@ public class MainActivity extends Activity {
         header.setPadding(dp(18), dp(14), dp(18), dp(6));
 
         gpsText = Ui.tv(this, "GPS: 未激活", 13f, Ui.SUB, false);
+        gpsText.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openAppSettings();
+            }
+        });
         header.addView(gpsText, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         histText = Ui.tv(this, "历史行程 ›", 13f, Ui.ACCENT, false);
@@ -1275,6 +1281,48 @@ public class MainActivity extends Activity {
         libTip.setPadding(dp(4), dp(8), dp(4), 0);
         p.addView(libTip);
 
+        // 悬浮小表：切到桌面或别的 App，也能看到车速和"在不在记"
+        p.addView(sectionTitle("悬浮窗"));
+        p.addView(segmented(new String[]{"开（桌面也能看车速）", "关"},
+                sp.getBoolean("floatWin", true) ? 0 : 1, new OnSelect() {
+            @Override
+            public void onSelect(int index) {
+                boolean on = index == 0;
+                sp.edit().putBoolean("floatWin", on).apply();
+                if (!on) {
+                    FloatingSpeed.hide();
+                } else if (RecordService.running) {
+                    if (FloatingSpeed.canShow(MainActivity.this)) {
+                        FloatingSpeed.show(MainActivity.this);
+                    } else {
+                        Toast.makeText(MainActivity.this, "还要给系统「显示在其他应用上层」权限", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            }
+        }));
+        LinearLayout floatCard = Ui.card(this);
+        floatCard.addView(permRow("显示在其他应用上层", FloatingSpeed.canShow(this)));
+        TextView floatBtn = Ui.tv(this, FloatingSpeed.canShow(this) ? "已允许，回到桌面就能看到小窗"
+                : "去系统里打开「显示在其他应用上层」›", 13f, FloatingSpeed.canShow(this) ? Ui.SUB : Ui.ACCENT, false);
+        floatBtn.setPadding(0, dp(8), 0, 0);
+        floatBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:" + getPackageName())));
+                } catch (Throwable t) {
+                    openAppSettings();
+                }
+            }
+        });
+        floatCard.addView(floatBtn);
+        TextView floatTip = Ui.tv(this, "小窗只显示当前车速和「在记 / 没在记 / 断档几段」，可以拖着挪位置，点一下就回到 App。"
+                + "它跟通知栏一样只是显示，不额外定位、不联网；结束记录时自动收起。", 12f, Ui.SUB, false);
+        floatTip.setPadding(0, dp(6), 0, 0);
+        floatCard.addView(floatTip);
+        p.addView(floatCard, marginTop(12));
+
         p.addView(sectionTitle("地图镜头"));
         p.addView(segmented(new String[]{"紧凑 24%", "标准 40%", "宽松 60%"},
                 camFrame <= 0.15 ? 0 : (camFrame >= 0.26 ? 2 : 1), new OnSelect() {
@@ -1348,14 +1396,45 @@ public class MainActivity extends Activity {
         permCard.addView(permRow("定位（精确位置）", hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)));
         permCard.addView(permRow("通知（后台常驻）", Build.VERSION.SDK_INT < 33
                 || hasPermission("android.permission.POST_NOTIFICATIONS")));
+        permCard.addView(permRow(Build.VERSION.SDK_INT >= 29
+                ? "后台定位（始终允许）" : "后台定位（本机系统不分）", bgLocationGranted()));
+        permCard.addView(permRow("电池优化（已关闭）", batteryUnrestricted()));
+        TextView bgTip = Ui.tv(this, "长行程一定要开这两项：只给「仅使用中」的定位、或者系统把 App 冻进省电模式，"
+                + "锁屏后 GPS 会被掐断，轨迹就会整段缺失（这趟 02:49–03:03 丢了 14 分钟就是这么来的）。"
+                + "小米/红米还要在「应用设置 → 省电策略」里选「无限制」，并把 App 锁进最近任务。", 12f, Ui.SUB, false);
+        bgTip.setPadding(0, dp(10), 0, 0);
+        bgTip.setLineSpacing(dp(3), 1f);
+        permCard.addView(bgTip);
+        TextView bgBtn = Ui.tv(this, "去授权后台定位（选「始终允许」）›", 13f, Ui.ACCENT, false);
+        bgBtn.setPadding(0, dp(10), 0, 0);
+        bgBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                openAppSettings();
+            }
+        });
+        permCard.addView(bgBtn);
+        TextView battBtn = Ui.tv(this, "关闭电池优化（长行程必做）›", 13f, Ui.ACCENT, false);
+        battBtn.setPadding(0, dp(6), 0, 0);
+        battBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                try {
+                    Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                } catch (Throwable t) {
+                    openAppSettings();
+                }
+            }
+        });
+        permCard.addView(battBtn);
         TextView open = Ui.tv(this, "打开系统应用设置 ›", 13f, Ui.ACCENT, false);
         open.setPadding(0, dp(10), 0, 0);
         open.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:" + getPackageName()));
-                startActivity(i);
+                openAppSettings();
             }
         });
         permCard.addView(open);
@@ -1478,6 +1557,34 @@ public class MainActivity extends Activity {
         return Build.VERSION.SDK_INT < 23 || checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED;
     }
 
+    private void openAppSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** Android 9 及以下只有"允许/不允许"，10 起才分「仅使用中 / 始终允许」 */
+    private boolean bgLocationGranted() {
+        if (Build.VERSION.SDK_INT < 29) {
+            return true;
+        }
+        return checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean batteryUnrestricted() {
+        try {
+            if (Build.VERSION.SDK_INT < 23) {
+                return true;
+            }
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
     // ---------------- 权限 ----------------
 
     private void requestBasicPermissions() {
@@ -1497,6 +1604,9 @@ public class MainActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             need.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
         }
+        if (Build.VERSION.SDK_INT == 29 && !bgLocationGranted()) {
+            need.add(Manifest.permission.ACCESS_BACKGROUND_LOCATION);   // 10 还肯在同一个弹窗里问，11 起只能去设置
+        }
         if (!need.isEmpty()) {
             requestPermissions(need.toArray(new String[0]), 100);
         }
@@ -1514,17 +1624,59 @@ public class MainActivity extends Activity {
 
     // ---------------- 记录控制 ----------------
 
+    /** 结束记录一定要二次确认：这一下点错，跑了几小时的数据就断了，没法接着录 */
+    private void confirmStop() {
+        final long elapsed = RecordService.elapsedMs();
+        String msg = String.format(Locale.CHINA,
+                "已记录 %s · 里程 %s km · 停站 %d 次\n结束后这趟就存档了，不能接着往下录。",
+                Ui.duration(elapsed), Ui.km(RecordService.distM), RecordService.stopCount);
+        // 最后一次定位要是很久以前，说明最后这段压根没记上（到站/发车都会丢），
+        // 就在这个确认弹窗里说清楚——这跟"手滑点错"是两回事，但都是结束前该看一眼的
+        long lastAge = RecordService.lastFixTs > 0
+                ? (System.currentTimeMillis() - RecordService.lastFixTs) / 1000 : -1;
+        if (lastAge >= 60) {
+            msg += String.format(Locale.CHINA,
+                    "\n⚠ 最后一次定位在 %d 分 %d 秒前，最后这段到站/发车可能没记上。",
+                    lastAge / 60, lastAge % 60);
+        } else if (lastAge >= 15) {
+            msg += String.format(Locale.CHINA, "\n⚠ 最后一次定位在 %d 秒前，最后这点路可能没记全。", lastAge);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("结束这次记录？")
+                .setMessage(msg)
+                .setPositiveButton("结束并存档", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        doStop();
+                    }
+                })
+                .setNegativeButton("继续记录", null)
+                .show();
+    }
+
+    private void doStop() {
+        final long tid = RecordService.tripId;      // 服务收尾前先记住这趟的 id
+        startService(new Intent(this, RecordService.class).setAction(RecordService.ACTION_STOP));
+        Toast.makeText(this, "已结束记录，正在生成本次行程", Toast.LENGTH_SHORT).show();
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                mapLoadedTrip = false;      // 刚结束的这趟，地图重新按新行程取点（含停站标点）
+                update();
+                // 结束就直接把"本次行程"摊开给人看：起终点、里程用时、最高/均速、停站与途经站
+                if (tid > 0) {
+                    Intent it = new Intent(MainActivity.this, TripDetailActivity.class);
+                    it.putExtra("trip_id", tid);
+                    it.putExtra("just", true);
+                    startActivity(it);
+                }
+            }
+        }, 1400);       // 等落库和终点停站补记跑完，详情页打开就是最终数字
+    }
+
     private void toggle() {
         if (RecordService.running) {
-            startService(new Intent(this, RecordService.class).setAction(RecordService.ACTION_STOP));
-            Toast.makeText(this, "已结束记录，可在历史行程查看", Toast.LENGTH_SHORT).show();
-            handler.postDelayed(new Runnable() {
-                @Override
-                public void run() {
-                    mapLoadedTrip = false;      // 刚结束的这趟，地图重新按新行程取点（含停站标点）
-                    update();
-                }
-            }, 900);
+            confirmStop();
             return;
         }
         if (Build.VERSION.SDK_INT >= 23
@@ -1551,6 +1703,18 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- 刷新 ----------------
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        FloatingSpeed.onActivityStart(this);
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        FloatingSpeed.onActivityStop();
+    }
 
     @Override
     protected void onResume() {
@@ -1598,6 +1762,11 @@ public class MainActivity extends Activity {
     private void update() {
         boolean rec = RecordService.running;
         float kmh = rec ? RecordService.speedKmh : 0f;
+        // 定位断了就别把上一帧的速度挂在表盘上：屏幕上该归零，原因交给下面的"无定位 N 秒"
+        if (rec && RecordService.lastFixTs > 0
+                && System.currentTimeMillis() - RecordService.lastFixTs > 8000) {
+            kmh = 0f;
+        }
         // 表盘量程跟着车速往上放大一圈（只放大不缩回，免得来回跳），停车后再落回设置值
         if (rec) {
             float need = kmh * 1.06f;
@@ -1617,7 +1786,9 @@ public class MainActivity extends Activity {
             gauge.setMax(gaugeBaseMax);
         }
         gauge.setValue(kmh);
-        numSpeed.setText(String.format(Locale.CHINA, "%.0f", kmh));
+        // 低速留一位小数：原来 %.0f 会把 4 km/h 以下的真实速度抹成 0，看着像"车没动"
+        numSpeed.setText(kmh < 9.95f ? String.format(Locale.CHINA, "%.1f", kmh)
+                : String.format(Locale.CHINA, "%.0f", kmh));
 
         long elapsed = rec ? RecordService.elapsedMs() : 0;
         double dist = rec ? RecordService.distM : 0;
@@ -1660,14 +1831,22 @@ public class MainActivity extends Activity {
             numStopNow.setText(stopNowTxt);
         }
         int gaps = rec ? RecordService.gapSegs : 0;
+        double gapKm = rec ? RecordService.gapMeters / 1000.0 : 0;
+        String gapTxt = gaps > 0
+                ? String.format(Locale.CHINA, " · 断档 %d 段%s", gaps,
+                gapKm >= 0.05 ? String.format(Locale.CHINA, " 约 %.1f km 未记", gapKm) : "")
+                : "";
         mapInfo.setText(String.format(Locale.CHINA, "距离 %s · 时间 %s · 平均 %.0f · 最高 %.0f%s",
-                Ui.km(dist), Ui.duration(elapsed), avg, max,
-                gaps > 0 ? " · 断档 " + gaps + " 段" : ""));
+                Ui.km(dist), Ui.duration(elapsed), avg, max, gapTxt));
 
         if (rec && RecordService.lat != 0) {
             long lost = RecordService.lastFixTs > 0
                     ? (System.currentTimeMillis() - RecordService.lastFixTs) / 1000 : 0;
-            if (lost >= 8) {
+            if (!bgLocationGranted()) {
+                // 光有"仅使用中"的定位，锁屏/切后台会被系统掐掉，录制中就得提醒，别等丢完才发现
+                gpsText.setText("后台定位未授权：锁屏会丢点，点此去开「始终允许」›");
+                gpsText.setTextColor(Ui.WARN);
+            } else if (lost >= 8) {
                 gpsText.setText(String.format(Locale.CHINA, "GPS: 信号中断 %d 秒（这段是直连）", lost));
                 gpsText.setTextColor(Ui.WARN);
             } else {

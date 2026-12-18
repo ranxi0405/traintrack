@@ -134,7 +134,9 @@ class DashboardView extends View {
 
         // 数字
         num.setTextSize(r * 0.42f);
-        canvas.drawText(String.format(Locale.CHINA, "%.0f", value), cx, cy + r * 0.46f, num);
+        canvas.drawText(value < 9.95f
+                ? String.format(Locale.CHINA, "%.1f", value)
+                : String.format(Locale.CHINA, "%.0f", value), cx, cy + r * 0.46f, num);
         unit.setTextSize(Math.max(dp(11f), r * 0.115f));
         canvas.drawText("公里/小时", cx, cy + r * 0.66f, unit);
     }

@@ -66,6 +66,14 @@ public class TT {
         System.out.printf(Locale.CHINA, "平均速度   %.0f km/h%n", st.avgKmh);
         System.out.printf(Locale.CHINA, "行驶时间   %.0f 秒%n", st.movingMs / 1000.0);
         System.out.println("停站次数   " + st.stopCount());
+        SimpleDateFormat f3 = new SimpleDateFormat("HH:mm:ss", Locale.CHINA);
+        for (StopEvent e : st.events) {
+            System.out.printf(Locale.CHINA, "  事件 %s %s 停%s  (%.5f,%.5f)%n",
+                    e.kind == StopEvent.KIND_STOP ? "停车" : "发车",
+                    f3.format(new java.util.Date(e.ts)),
+                    e.kind == StopEvent.KIND_STOP ? (e.durationMs / 1000) + "s" : "-",
+                    e.lat, e.lon);
+        }
         // 曲线抖动检查：相邻两点速度差换算成每秒变化，看是不是还在过山车
         int big = 0, cnt = 0;
         float maxJump = 0, sum = 0;

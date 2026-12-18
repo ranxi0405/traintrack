@@ -16,12 +16,15 @@ import android.location.LocationManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
@@ -46,6 +49,7 @@ public class RecordService extends Service {
     static float maxKmh;
     static int pointCount;
     static int gapSegs;
+static double gapMeters;             // 断档期间"没记上"的路程合计（米），给界面提示用
 static int dupCount;                 // 重复投递被丢弃的定位数
 static int badAccCount;              // 精度太差被丢弃的定位数
 static int speedFixCount;            // 速度坏值被纠正的帧数
@@ -87,6 +91,11 @@ static double lastSpeedKmh;
     private TrackDb db;
     private PowerManager.WakeLock wakeLock;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    // 定位回调必须跑在自己的线程上：主线程一画地图、一读写数据库就卡住，
+    // LocationManager 只会把排队期间的最新一帧投过来，其余帧直接丢，
+    // 表现就是"中途莫名其妙少一段"。放到独立 looper 后主线程再卡也不影响采样。
+    private HandlerThread locThread;
+    private Handler locHandler;
 
     private final ArrayList<TrackPoint> all = new ArrayList<>();
     private final ArrayList<TrackPoint> pending = new ArrayList<>();
@@ -97,6 +106,12 @@ static double lastSpeedKmh;
     private double winLat, winLon;         // 停站判定窗口的起点位置
     private long winTs;                    // 窗口起点时刻
     private long stopEvtId;              // 当前这次停站对应的库记录，发车时回填出发时刻
+    private long lastClosedStopId;       // 刚收口的那条停站，用来判断"是同一站又停了"还是"新停一站"
+    private long lastClosedTs;
+    private double lastClosedLat, lastClosedLon;
+    private long depCandidateTs;         // 停站期间第一次走出 80 米的时刻，收口时当发车时刻用
+    private long depFarTs;               // 第一次跑到"停站点 280 米以外"的时刻（连续满一定时间才算发车）
+    private boolean stopAtStation;       // 这一站是在车站里停的（站台上能走很远，兜底门槛要更宽）
 
     /** 录制中已经发生的停站（地图上实时打点用） */
     static final ArrayList<StopMark> liveStops = new ArrayList<>();
@@ -125,6 +140,15 @@ static double lastSpeedKmh;
     private double stopOutM = 80.0;
     private double stopOutVM = 25.0;
 
+    /** GPS 报的速度：1.3 km/h 以下当静止噪声抹平，其余原样留着，绝不因为"钉点"而清零 */
+    private static float speedOf(Location l) {
+        if (!l.hasSpeed()) {
+            return 0f;
+        }
+        float v = l.getSpeed();
+        return v < 0.35f ? 0f : v;
+    }
+
     private static float median3(float a, float b, float c) {
         if (a > b) {
             float t = a;
@@ -135,6 +159,38 @@ static double lastSpeedKmh;
             b = c;
         }
         return Math.max(a, b);
+    }
+
+    /**
+     * 最近 12 秒的位移折算速度（km/h）。
+     * 手机 GPS 在 8 km/h 以下基本报 0，只有位移才看得出"在慢慢动"：
+     * 5 km/h 走 12 秒 = 17 米，±5 米噪声摊薄后能分辨；真停车 12 秒挪不出几米，读数仍是 0。
+     */
+    private float slideKmh(long nowTs) {
+        synchronized (LOCK) {
+            int n0 = recent.size();
+            if (n0 < 4) {
+                return 0f;
+            }
+            int from = n0 - 1;
+            for (int k = n0 - 1; k >= 0; k--) {
+                if (nowTs - recent.get(k).ts > 12000L) {
+                    break;
+                }
+                from = k;
+            }
+            if (n0 - from < 4) {
+                return 0f;
+            }
+            TrackPoint a = recent.get(from);
+            TrackPoint b = recent.get(n0 - 1);
+            long span = b.ts - a.ts;
+            if (span < 8000L) {
+                return 0f;
+            }
+            double d = Geo.distance(a.lat, a.lon, b.lat, b.lon);
+            return (float) (d / (span / 1000.0) * 3.6);
+        }
     }
 
     private final Runnable ticker = new Runnable() {
@@ -220,6 +276,7 @@ static double lastSpeedKmh;
         maxKmh = 0;
         speedKmh = 0;
         gapSegs = 0;
+        gapMeters = 0;
         driftCount = 0;
         dupCount = 0;
         badAccCount = 0;
@@ -229,6 +286,10 @@ static double lastSpeedKmh;
         stopCount = 0;
         stopStartTs = 0;
         stopEvtId = 0;
+        lastClosedStopId = 0;
+        lastClosedTs = 0;
+        depCandidateTs = 0;
+        depFarTs = 0;
         curMark = null;
         synchronized (LOCK) {
             liveStops.clear();
@@ -238,6 +299,7 @@ static double lastSpeedKmh;
         winLat = 0;
         winLon = 0;
         lastStopName = "";
+        stopAtStation = false;
         lastFixTs = 0;
         synchronized (LOCK) {
             recent.clear();
@@ -277,12 +339,18 @@ static double lastSpeedKmh;
             }
         };
 
+        if (locThread == null) {
+            locThread = new HandlerThread("tt-loc");
+            locThread.start();
+            locHandler = new Handler(locThread.getLooper());
+        }
+        final Looper locLooper = locHandler.getLooper();
         try {
-            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, listener, Looper.getMainLooper());
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, listener, locLooper);
         } catch (Exception ignored) {
         }
         try {
-            lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 0f, listener, Looper.getMainLooper());
+            lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 0f, listener, locLooper);
         } catch (Exception ignored) {
         }
         // 被动定位（PASSIVE）不再订阅：它只是把别的 App（或我们自己的 GPS）刚拿到的
@@ -305,6 +373,8 @@ static double lastSpeedKmh;
         }
         registerGnss(lm);
         handler.postDelayed(ticker, 1000);
+        // 悬浮小表：设置里开着、系统给了"显示在其他应用上层"，录制中就一直挂着
+        FloatingSpeed.showIfEnabled(this);
     }
 
     private void registerGnss(LocationManager lm) {
@@ -398,11 +468,15 @@ static double lastSpeedKmh;
             return;
         }
         long ts = location.getTime();
-        if (ts <= 0 || Math.abs(now - ts) > 15000L) {
-            ts = now;                   // 定位时间不可靠（缓存定位/设备时钟异常）时用系统时间
+        if (ts <= 0) {
+            ts = now;                   // 极少数厂商会返回 0，只能退回系统时间
         }
+        // 时间戳不再改写。以前迟到/重复的点会被强行改成"上一帧 + 200ms"，
+        // 结果是攒在系统里的几十帧定位被压进零点几秒：位置还在走、时间轴却被吃掉十几分钟，
+        // 最高速也被刷成三四百。迟到的点就按它真实时刻入库；时间不前进的重复帧直接丢。
         if (lastAccepted != null && ts <= lastAccepted.ts) {
-            ts = lastAccepted.ts + 200L; // 保证时间严格递增
+            dupCount++;
+            return;
         }
         double rawLat = location.getLatitude();
         double rawLon = location.getLongitude();
@@ -410,7 +484,16 @@ static double lastSpeedKmh;
         // 判据：最近 8 点本来就挤在 25 米内（说明在原地抖），且新点自己也落在质心 30 米内。
         // 新点一离开圈子就说明真的开动了，立刻按真实位置记，绝不把移动拉回去。
         boolean parked = false;
-        boolean movingFast = location.hasSpeed() && location.getSpeed() * 3.6f > 12f;
+        // 只有"真的没动"才钉住：GPS 自己报的速度低于 1.2 m/s（≈4.3 km/h）才算疑似静止。
+        // 以前门槛是 12 km/h，列车低速出站、慢慢溜车都被钉死并顺手把速度写成 0，
+        // 所以仪表盘上 8 km/h 以下永远显示 0。
+        boolean movingFast = location.hasSpeed() && location.getSpeed() > 1.2f;
+        // 手机 GPS 在 8 km/h 以下基本报 0（多普勒分辨率不够），只看它就会把"在慢慢溜"当成"停着不动"，
+        // 钉点 + 速度写 0，仪表盘全是 0。所以再用最近 12 秒的位移说一句话：位移说在动，就不钉。
+        float slide = slideKmh(ts);
+        if (slide > 3.0f) {
+            movingFast = true;
+        }
         if (!movingFast) {
             synchronized (LOCK) {
                 int n0 = recent.size();
@@ -431,7 +514,7 @@ static double lastSpeedKmh;
                     double off = Geo.distance(cLat, cLon, rawLat, rawLon);
                     // 钉点最多钉 60 秒：慢速溜车不会永远被冻在原地，超时就用新质心重新钉
                     boolean stale = pinSet && (System.currentTimeMillis() - pinTs) > 60000L;
-                    if (rad < 25.0 && (off < 30.0 || stale)) {
+                    if (rad < 12.0 && (off < 18.0 || stale)) {
                         // 钉死第一个质心，之后不管 GPS 往哪飘都回到这个点，轨迹长度一点不涨
                         if (!pinSet || stale) {
                             pinLat = cLat;
@@ -454,10 +537,14 @@ static double lastSpeedKmh;
                 rawLat,
                 rawLon,
                 location.hasAltitude() ? location.getAltitude() : 0d,
-                parked ? 0f : (location.hasSpeed() ? location.getSpeed() : 0f),
+                speedOf(location),
                 location.hasBearing() ? location.getBearing() : 0f,
                 accuracy,
                 false);
+        // GPS 报 0 但位移说在走：低速段（1–8 km/h）用位移折算补上，别在仪表盘上显示成"停着"
+        if (p.speed * 3.6f < 1.5f && slide >= 2.0f) {
+            p.speed = Math.min(slide, 12f) / 3.6f;
+        }
 
         synchronized (LOCK) {
             if (lastAccepted != null) {
@@ -475,6 +562,7 @@ static double lastSpeedKmh;
                     }
                     jumpCount = 0;          // 连续跳点：认为位置已经切换，重设起点不计距离
                     gapSegs++;
+                    gapMeters += d;
                     lastAccepted = p;
                     all.add(p);
                     pending.add(p);
@@ -510,10 +598,13 @@ static double lastSpeedKmh;
                 }
                 // 限幅按"每秒"算，不按"每帧"算：进隧道断 40 秒再出来，速度该一次跳到 300 就不该被判假。
                 // 15 km/h 每秒 ≈ 4.2 m/s²，比任何车都猛，高铁 0.6 m/s² 完全在框内。
-                double dvMax = Math.max(40.0, 15.0 * dtS0);
+                double dvMax = Math.max(25.0, 15.0 * dtS0);
                 if (lastSpeedKmh > 1.0 && Math.abs(gpsKmh - lastSpeedKmh) > dvMax) {
                     speedFixCount++;
-                    double step = Math.max(20.0, 7.5 * dtS0);
+                    // 每帧最多改 15 km/h 每秒的量：5 Hz 采样时就是 3 km/h 一格。
+                    // 原来固定 20 一格，在 0.2 秒一帧的缓冲点里等于每秒允许 100 km/h 的跳变，
+                    // 收尾那串 402→262 的"刹车阶梯"就是这么来的。
+                    double step = Math.max(2.0, 15.0 * dtS0);
                     gpsKmh = Math.max(0.0, lastSpeedKmh + (gpsKmh > lastSpeedKmh ? step : -step));
                 }
                 lastSpeedKmh = gpsKmh;
@@ -545,6 +636,7 @@ static double lastSpeedKmh;
                     if (driftCount >= 3 && p.acc > 0 && p.acc < 60f) {
                         driftCount = 0;
                         gapSegs++;
+                        gapMeters += Geo.distance(lastAccepted.lat, lastAccepted.lon, p.lat, p.lon);
                         lastAccepted = p;
                         speedKmh = 0f;
                         lat = p.lat;
@@ -568,6 +660,13 @@ static double lastSpeedKmh;
                 driftCount = 0;
                 if (dt > 5000L) {
                     gapSegs++;
+                    gapMeters += d;
+                    // 断档十几分钟、回来还在原地：这段时间肯定停着，只是没点。
+                    // 补一条停站，否则回看时这一段是空白，用户以为车一直在开（这趟 02:49–03:03 就是这样）。
+                    if (dt >= 180000L && stopStartTs == 0
+                            && Geo.distance(lastAccepted.lat, lastAccepted.lon, p.lat, p.lon) < 400.0) {
+                        stopDuringGap(lastAccepted.ts, p);
+                    }
                 }
             }
             lastAccepted = p;
@@ -623,7 +722,7 @@ static double lastSpeedKmh;
                 smInit = true;
             }
             TrackPoint sp = new TrackPoint(p.ts, smLat, smLon, p.alt,
-                    parked ? 0f : p.speed, p.bearing, p.acc, p.interp);
+                    p.speed, p.bearing, p.acc, p.interp);
             // 蓝点和镜头一律跟平滑点：原来跟原始点，等于每秒按噪声把整张图平移一次，
             // 看着就是"地图到处跳"，而画的线却是平滑的，两者还对不上
             lat = smLat;
@@ -670,17 +769,64 @@ static double lastSpeedKmh;
                 winTs = nowMs;
             }
             double winD = Geo.distance(winLat, winLon, p.lat, p.lon);
-            // 走出这一步就算发车（火车 80 米 / 汽车 60 米；车速上来了门槛再收窄）
-            if (winD > stopOutM || (sm > 15f && winD > stopOutVM)) {
+            // 锚点必须是"当前这块地方"：没在停站时，离锚点 300 米开外就说明这个锚点已经过期
+            // （第一个点是基站/网络粗定位、断档十几分钟后在别处醒来、单点跳变），必须把窗口挪到
+            // 这一点。否则后面的停站判定全拿一条几公里外的旧锚点在算，会凭空冒出"发车"、
+            // 还会把到站时刻和发车时刻算错。
+            if (stopStartTs == 0 && winD > 300.0) {
+                winLat = p.lat;
+                winLon = p.lon;
+                winTs = nowMs;
+                winD = 0;
+            }
+            // 走出 80 米不再等于发车：人下车在站台上走动就能走出这个距离（武昌那趟就是这么被记成
+            // "停两次"的）。火车发车一定伴随速度上来，人步行只有 4–6 km/h，所以：
+            //   走出 1.8 倍（火车 144 m / 汽车 108 m）且速度 >12 km/h 才算开走；
+            //   速度一直上不来时（怠速 7–10 km/h 慢慢爬），要待在 3.5 倍以外满 5 分钟才兜底收口。
+            if (stopStartTs != 0) {
+                if (winD < stopOutM * 0.9) {
+                    depCandidateTs = 0;      // 又走回站里了：刚才那次出圈不算发车，重新计
+                    depFarTs = 0;
+                } else if (depCandidateTs == 0 && winD > stopOutM) {
+                    depCandidateTs = nowMs;  // 这一刻最接近真正的发车时刻，收口时用它
+                }
+                // 大站从车厢走到站房、走到站台尽头动辄三四百米，所以"跑到 280 米以外"本身
+                // 不能算发车——要连续待在 280 米以外满一段时间才算（真发车早被上面的速度门槛收走，
+                // 这条只是给"怠速 7–10 km/h 慢慢爬出站"留的兜底，不用抢快）。走回来就重新计时。
+                // 站台上能逛很久，所以车站里的站给到 10 分钟；线路中间停的只给 5 分钟。
+                if (winD > stopOutM * 3.5) {
+                    if (depFarTs == 0) {
+                        depFarTs = nowMs;
+                        android.util.Log.d("TT", "far gate start winD=" + (int) winD
+                                + " station=" + stopAtStation);
+                    }
+                } else if (winD < stopOutM * 3.15) {     // 0.9 滞后：在 280 米边上蹭一下不算重新计时
+                    depFarTs = 0;
+                }
+            }
+            long farGateMs = debugMode ? 30000L : (stopAtStation ? 600000L : 300000L);
+            boolean leftStation = (winD > stopOutM * 1.8 && sm > 12f)
+                    || (depFarTs > 0 && nowMs - depFarTs >= farGateMs)
+                    || (sm > 15f && winD > stopOutVM);
+            if (leftStation) {
+                android.util.Log.d("TT", "close stop winD=" + (int) winD + " sm=" + (int) sm
+                        + " cand=" + depCandidateTs + " far=" + depFarTs + " now=" + nowMs);
+                long depTs = depCandidateTs > 0 ? depCandidateTs : nowMs;   // 发车时刻取"刚走出 80 米"那一刻
+                depCandidateTs = 0;
+                depFarTs = 0;
                 if (stopEvtId > 0) {                 // 开动了：补上发车时刻
                     try {
-                        db.closeStop(stopEvtId, nowMs);
+                        db.closeStop(stopEvtId, depTs);
+                        lastClosedStopId = stopEvtId;
+                        lastClosedTs = depTs;
+                        lastClosedLat = lastStopLat;
+                        lastClosedLon = lastStopLon;
                     } catch (Throwable ignored) {
                     }
                     stopEvtId = 0;
                 }
                 if (curMark != null && curMark.ongoing()) {
-                    curMark.depTs = nowMs;           // 地图上的这个点同时收口
+                    curMark.depTs = depTs;           // 地图上的这个点同时收口
                     curMark = null;
                 }
                 stopStartTs = 0;
@@ -688,8 +834,32 @@ static double lastSpeedKmh;
                 winLon = p.lon;
                 winTs = nowMs;
             } else if (stopStartTs == 0 && nowMs - winTs >= (debugMode ? 20000L : stopWinMs)) {
+                // 十分钟内、还在原地：GPS 抖一下把停站"关"了又"开"，不该多记一站
+                // （这趟武昌就到站后被 20 秒的断档劈成了两条，列表里看着像停了两次）
+                if (lastClosedStopId > 0 && nowMs - lastClosedTs <= 600000L
+                        && Geo.distance(lastClosedLat, lastClosedLon, p.lat, p.lon) < 400.0) {
+                    try {
+                        db.reopenStop(lastClosedStopId);
+                    } catch (Throwable ignored) {
+                    }
+                    stopEvtId = lastClosedStopId;
+                    lastClosedStopId = 0;
+                    stopStartTs = winTs;
+                    depCandidateTs = 0;                  // 接回原记录：发车候选顺着这一刻重新算
+                    depFarTs = 0;
+                    synchronized (LOCK) {
+                        if (!liveStops.isEmpty()) {
+                            StopMark m = liveStops.get(liveStops.size() - 1);
+                            m.depTs = 0;
+                            curMark = m;
+                        }
+                    }
+                    return;
+                }
                 stopStartTs = winTs;                 // 这一站从窗口起点就开始停了
                 stopCount++;
+                depCandidateTs = 0;                  // 新的这一站，发车候选从零开始算
+                depFarTs = 0;
                 lastStopLat = p.lat;
                 lastStopLon = p.lon;
                 String nm = "";
@@ -700,7 +870,9 @@ static double lastSpeedKmh;
                 // 本地车站库（3,493 个客运站、不联网）：停稳的这一刻就能给出「信阳站」
                 if ((nm == null || nm.trim().length() == 0) && stationLibOn) {
                     try {
-                        String lib = StationLib.nearest(this, p.lat, p.lon);
+                        // 火车按 1 公里认站：站台到站房经常有几百米，350 米会白丢名字（这趟麻城就没认上）
+                        String lib = StationLib.nearest(this, p.lat, p.lon,
+                                "train".equals(mode) ? 1000.0 : StationLib.RADIUS);
                         if (lib != null) {
                             nm = lib;
                         }
@@ -708,6 +880,7 @@ static double lastSpeedKmh;
                     }
                 }
                 lastStopName = nm == null ? "" : nm;
+                stopAtStation = lastStopName.length() > 0;   // 认得出站名 = 在车站里停，站台上走动要宽容
                 try {
                     stopEvtId = db.addStop(tripId, winTs, p.lat, p.lon, lastStopName);
                 } catch (Throwable ignored) {
@@ -758,17 +931,124 @@ static double lastSpeedKmh;
             }
         }
 
-        if (pending.size() >= 20) {
+        // 攒 8 个点就落一次库：原来要等 20 个（1 Hz 时 20 秒），进程被系统杀掉时这 20 秒就没了
+        if (pending.size() >= 8) {
             flush();
         }
     }
 
-    private void flush() {
-        if (pending.isEmpty()) {
+    /** 结束录制时补记的终点停站：到站时刻取最后一段静止的起点，发车时刻就是结束时刻 */
+    private void terminalStop(long arrTs, TrackPoint last) {
+        if (last.ts - arrTs < 8000L) {
             return;
         }
-        ArrayList<TrackPoint> copy = new ArrayList<>(pending);
-        pending.clear();
+        String nm = "";
+        try {
+            nm = db.getStopName(last.lat, last.lon);
+        } catch (Throwable ignored) {
+        }
+        if ((nm == null || nm.trim().length() == 0) && stationLibOn) {
+            try {
+                String lib = StationLib.nearest(this, last.lat, last.lon,
+                        "train".equals(mode) ? 1000.0 : StationLib.RADIUS);
+                if (lib != null) {
+                    nm = lib;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (nm == null) {
+            nm = "";
+        }
+        long sid = 0;
+        try {
+            long id = db.addStop(tripId, arrTs, last.lat, last.lon, nm);
+            db.closeStop(id, last.ts);
+            sid = id;
+        } catch (Throwable ignored) {
+        }
+        android.util.Log.d("TT", "terminal stop id=" + sid + " trip=" + tripId + " name=" + nm);
+        stopCount++;
+        lastStopName = nm;
+        lastStopLat = last.lat;
+        lastStopLon = last.lon;
+        StopMark lm = new StopMark();
+        lm.lat = last.lat;
+        lm.lon = last.lon;
+        lm.arrTs = arrTs;
+        lm.depTs = last.ts;
+        lm.index = stopCount;
+        lm.name = nm;
+        lm.kind = StopMark.KIND_STATION;
+        synchronized (LOCK) {
+            liveStops.add(lm);
+        }
+    }
+
+    /** 断档期间原地不动的补记：时间范围取断档首尾，位置取回来那一点 */
+    private void stopDuringGap(long arrTs, TrackPoint p) {
+        long depTs = p.ts;
+        if (depTs - arrTs < 120000L) {
+            return;
+        }
+        String nm = "";
+        try {
+            nm = db.getStopName(p.lat, p.lon);
+        } catch (Throwable ignored) {
+        }
+        if ((nm == null || nm.trim().length() == 0) && stationLibOn) {
+            try {
+                String lib = StationLib.nearest(this, p.lat, p.lon,
+                        "train".equals(mode) ? 1000.0 : StationLib.RADIUS);
+                if (lib != null) {
+                    nm = lib;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (nm == null) {
+            nm = "";
+        }
+        stopCount++;
+        lastStopLat = p.lat;
+        lastStopLon = p.lon;
+        lastStopName = nm;
+        long id = 0;
+        try {
+            id = db.addStop(tripId, arrTs, p.lat, p.lon, nm);
+        } catch (Throwable ignored) {
+        }
+        // 这条停站先不急着收口：醒来后车可能还在站里，交给正常的"走出 80 米才算发车"去收，
+        // 否则会和下一帧的停站判定各记一条，列表里又多一行。
+        stopEvtId = id;
+        stopStartTs = arrTs;
+        StopMark lm = new StopMark();
+        lm.lat = p.lat;
+        lm.lon = p.lon;
+        lm.arrTs = arrTs;
+        lm.depTs = 0;
+        lm.index = stopCount;
+        lm.name = nm;
+        lm.kind = StopMark.KIND_STATION;          // 断档里原地不动，火车只能是在站里
+        curMark = lm;
+        synchronized (LOCK) {
+            liveStops.add(lm);
+        }
+        // 站点窗口从"回来这一点"重新起算
+        winLat = p.lat;
+        winLon = p.lon;
+        winTs = System.currentTimeMillis();
+    }
+
+    private void flush() {
+        ArrayList<TrackPoint> copy;
+        synchronized (LOCK) {
+            if (pending.isEmpty()) {
+                return;
+            }
+            copy = new ArrayList<>(pending);
+            pending.clear();
+        }
         db.addPoints(tripId, copy);
     }
 
@@ -786,6 +1066,16 @@ static double lastSpeedKmh;
                 }
             } catch (Exception ignored) {
             }
+            // 先让定位线程把排队的回调跑完再退出，然后统一落库，收尾那几个点不会丢
+            if (locThread != null) {
+                locThread.quitSafely();
+                try {
+                    locThread.join(400);
+                } catch (Throwable ignored) {
+                }
+                locThread = null;
+                locHandler = null;
+            }
             flush();
             List<TrackPoint> snapshot;
             synchronized (LOCK) {
@@ -794,6 +1084,48 @@ static double lastSpeedKmh;
             TrackStats st = TrackStats.compute(snapshot, 5 * 60 * 1000L);
             long endTs = snapshot.isEmpty() ? System.currentTimeMillis()
                     : snapshot.get(snapshot.size() - 1).ts;
+            // 终点站几乎永远记不上：车到站停稳、人马上点结束，静止时长够不到 90 秒的判定窗口，
+            // 回看时最后一站是空的（岳阳→长沙那趟就是这样，长沙停稳 32 秒、记 0 站）。
+            // 收尾时补判一次：从最后一点往回走，找出"最后一段原地不动"是从哪一刻开始的
+            // （40 米半径内、最多回溯 2 分钟），停稳超过 8 秒就补一条。
+            // 原来固定看"40 秒前那一点"，人停稳后十秒内点结束就补不上——正好是最常见的操作。
+            if (stopEvtId == 0 && snapshot.size() > 1) {
+                // all 里按"收到顺序"排，缓冲补点可能后到但时间戳更早，所以按时间戳理一遍再回溯
+                ArrayList<TrackPoint> chrono = new ArrayList<>(snapshot);
+                Collections.sort(chrono, new Comparator<TrackPoint>() {
+                    @Override
+                    public int compare(TrackPoint a, TrackPoint b) {
+                        return Long.compare(a.ts, b.ts);
+                    }
+                });
+                TrackPoint last = chrono.get(chrono.size() - 1);
+                int i = chrono.size() - 1;
+                long arrTs = last.ts;
+                while (i > 0) {
+                    TrackPoint q = chrono.get(i - 1);
+                    if (last.ts - q.ts > 120000L) {
+                        break;
+                    }
+                    if (Geo.distance(q.lat, q.lon, last.lat, last.lon) > 40.0) {
+                        break;
+                    }
+                    arrTs = q.ts;
+                    i--;
+                }
+                // 判据只看最后三段（约 5–6 秒）走了多远：车刚停稳时滤波还在把速度往下抹，
+                // 末帧可能还挂着十几 km/h（实测 12），但位置已经不动了；而"减速进站中途按结束"
+                // 的最后三段会走几十米，不会被误记成停站。
+                int k = chrono.size() - 1;
+                double tailM = k >= 2 ? Geo.distance(chrono.get(k - 2).lat, chrono.get(k - 2).lon,
+                        last.lat, last.lon) : 0;
+                long tailDt = k >= 2 ? last.ts - chrono.get(k - 2).ts : 0;
+                double tailKmh = tailDt > 0 ? tailM / (tailDt / 1000.0) * 3.6 : 999;
+                android.util.Log.d("TT", "terminal check static=" + (last.ts - arrTs)
+                        + " tail=" + (int) tailKmh + " n=" + chrono.size());
+                if (last.ts - arrTs >= 8000L && tailKmh < 6.0) {
+                    terminalStop(arrTs, last);
+                }
+            }
             // 结束时还在停着的那一站，就以结束时刻当发车时刻闭合掉
             if (stopEvtId > 0) {
                 try {
@@ -830,8 +1162,16 @@ static double lastSpeedKmh;
                         @Override
                         public void run() {
                             try {
-                                String a = GeoName.lookup(sLat, sLon);
-                                String b = GeoName.lookup(eLat, eLon);
+                                // 先认离线车站库（火车 1 公里内就是"阜阳站""武昌站"），
+                                // 认不出再去查地名——没网也能把起终点写清楚
+                                String a = StationLib.nearest(RecordService.this, sLat, sLon, 1000.0);
+                                String b = StationLib.nearest(RecordService.this, eLat, eLon, 1000.0);
+                                if (a == null || a.length() == 0) {
+                                    a = GeoName.lookup(sLat, sLon);
+                                }
+                                if (b == null || b.length() == 0) {
+                                    b = GeoName.lookup(eLat, eLon);
+                                }
                                 db.setPlace(tid, md, a, b);
                             } catch (Throwable ignored) {
                             }
@@ -841,6 +1181,7 @@ static double lastSpeedKmh;
             }
             stateText = "已结束";
         }
+        FloatingSpeed.hide();
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
         }
@@ -866,7 +1207,7 @@ static double lastSpeedKmh;
         String title;
         String text;
         synchronized (LOCK) {
-            title = String.format(Locale.CHINA, "%.0f km/h  ·  %s", speedKmh, stateText);
+            title = String.format(Locale.CHINA, "%s  ·  %s", Ui.kmhText(speedKmh), stateText);
             text = String.format(Locale.CHINA, "里程 %.2f km  ·  用时 %s",
                     distM / 1000.0, Ui.duration(elapsedMs()));
         }
@@ -903,6 +1244,7 @@ static double lastSpeedKmh;
         if (running) {
             stopRecording();
         }
+        FloatingSpeed.hide();       // 服务被系统回收时也别留一个孤儿小窗
         super.onDestroy();
     }
 

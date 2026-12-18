@@ -72,7 +72,14 @@ class ExportUtil {
             }
         }
         // 文件头写清楚这趟的来龙去脉，拿这一份文件就能自检，不用再翻数据库
-        sb.append("# 列车轨迹 1.9.10\n");
+        // 版本号读 APK 自己报的那个，别再写死——10 号那两份真机数据都标着"1.9.10"，其实是 1.10.0 录的，
+        // 事后翻档案根本分不清是哪一代采的点
+        String ver = "未知";
+        try {
+            ver = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0).versionName;
+        } catch (Throwable ignored) {
+        }
+        sb.append("# 列车轨迹 ").append(ver).append('\n');
         sb.append("# 行程,").append(trip.name == null ? "" : trip.name).append('\n');
         if (raw) {
             sb.append("# 口径,库里原样存的点（未清洗未补点）\n");

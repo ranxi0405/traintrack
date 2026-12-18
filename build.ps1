@@ -9,20 +9,23 @@ $BT       = Join-Path $SDK 'build-tools\34.0.0'
 $PLATFORM = Join-Path $SDK 'platforms\android-34\android.jar'
 $ROOT     = 'I:\dev\traintrack'
 $SRC      = Join-Path $ROOT 'app\src\main'
-$OUT      = Join-Path $ROOT 'build'
+$OUT      = if ($env:TT_OUT) { $env:TT_OUT } else { Join-Path $ROOT 'build' }
 $GEN      = Join-Path $OUT 'gen'
 $CLS      = Join-Path $OUT 'classes'
 $DEX      = Join-Path $OUT 'dex'
 $DIST     = Join-Path $ROOT 'dist'
 $KS       = Join-Path $ROOT 'keystore\traintrack.jks'
-$APKNAME  = 'TrainTrack-1.10.0.apk'
+$APKNAME  = 'TrainTrack-1.11.4.apk'
 
 $env:JAVA_HOME = $JDK
 $env:PATH = (Join-Path $JDK 'bin') + ';' + $env:PATH
 
 Write-Host '== 清理 =='
 foreach ($d in @($OUT, $DIST)) {
-    if (Test-Path $d) { Remove-Item -Recurse -Force $d }
+    if (Test-Path $d) {
+        try { Remove-Item -Recurse -Force $d -ErrorAction Stop }
+        catch { Write-Host "skip locked: $d" }
+    }
 }
 New-Item -ItemType Directory -Force -Path $GEN, $CLS, $DEX, $DIST | Out-Null
 
@@ -38,8 +41,8 @@ Write-Host '== aapt2 link =='
     --java $GEN `
     --min-sdk-version 26 `
     --target-sdk-version 34 `
-    --version-code 110000 `
-    --version-name '1.10.0' `
+    --version-code 111400 `
+    --version-name '1.11.4' `
     -A (Join-Path $SRC 'assets') `
     (Join-Path $OUT 'res.zip')
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link 失败' }
@@ -99,6 +102,8 @@ if ($LASTEXITCODE -ne 0) { throw 'apksigner 签名失败' }
 $size = [math]::Round((Get-Item $final).Length / 1MB, 2)
 Write-Host ''
 Write-Host "构建完成：$final  ($size MB)"
+
+
 
 
 
