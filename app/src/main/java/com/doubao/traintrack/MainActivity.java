@@ -106,6 +106,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        final long boot=android.os.SystemClock.elapsedRealtime();
         installCrashGuard();
         super.onCreate(savedInstanceState);
         if (Build.VERSION.SDK_INT >= 21) {
@@ -121,11 +122,23 @@ public class MainActivity extends Activity {
         camStep = sp.getFloat("camStep", 40f);
         camZoom = sp.getInt("camZoom", 15);
 
-        // 车站库先同步读进来：设置页要显示"内置多少个站"，读晚了就是 0
-        StationLib.loadNow(getApplicationContext());
         setContentView(buildRoot());
+        pageHost.getViewTreeObserver().addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener(){
+            public boolean onPreDraw(){
+                pageHost.getViewTreeObserver().removeOnPreDrawListener(this);
+                long ms=android.os.SystemClock.elapsedRealtime()-boot;
+                android.util.Log.i("TT","first layout ms="+ms);
+                pageHost.post(()->{
+                    sp.edit().putLong("layoutMs",ms).apply();
+                    StationLib.warmUp(getApplicationContext());
+                });
+                return true;
+            }
+        });
         requestBasicPermissions();
 
+        // Only debug builds accept simulated locations.
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)==0) return;
         android.content.IntentFilter ff = new android.content.IntentFilter("com.doubao.traintrack.FIX");
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(fixReceiver, ff, Context.RECEIVER_EXPORTED);
@@ -201,17 +214,6 @@ public class MainActivity extends Activity {
         pageHost = new FrameLayout(this);
         root.addView(pageHost, Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        pages[TAB_DASH] = buildDashPage();
-        pages[TAB_NUM] = buildNumPage();
-        pages[TAB_MAP] = buildMapPage();
-        pages[TAB_OFF] = buildOfflinePage();
-        pages[TAB_SET] = buildSetPage();
-        for (View p : pages) {
-            p.setVisibility(View.GONE);
-            pageHost.addView(p, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        }
-
         root.addView(buildTabBar(), Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(58)));
         showTab(TAB_DASH);
         return root;
@@ -238,10 +240,24 @@ public class MainActivity extends Activity {
         return bar;
     }
 
+    private void ensurePage(int idx) {
+        if(pages[idx]!=null) return;
+        if(idx==TAB_OFF) ensurePage(TAB_MAP);
+        View v=idx==TAB_DASH ? buildDashPage() : idx==TAB_NUM ? buildNumPage()
+            : idx==TAB_MAP ? buildMapPage() : idx==TAB_OFF ? buildOfflinePage() : buildSetPage();
+        pages[idx]=v;
+        v.setVisibility(View.GONE);
+        pageHost.addView(v,new FrameLayout.LayoutParams(-1,-1));
+    }
+
+    private int mapRequest;
     private void showTab(int idx) {
+        mapRequest++;
+        ensurePage(idx);
+        if(idx==TAB_SET) refreshSummary();
         tab = idx;
         for (int i = 0; i < pages.length; i++) {
-            pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            if (pages[i]!=null) pages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             if (i == idx) {
                 tabs[i].setTextColor(Ui.ACCENT);
                 tabs[i].setTypeface(Typeface.DEFAULT_BOLD);
@@ -253,6 +269,7 @@ public class MainActivity extends Activity {
             }
         }
         if (idx == TAB_MAP) {
+            if(RecordService.running) map.setFollow(true);
             mapLoadedTrip = false;
         }
         if (idx == TAB_OFF) {
@@ -471,7 +488,8 @@ public class MainActivity extends Activity {
         } else {
             double dm0 = Geo.distance(selfLat, selfLon, nl, np);
             // 5 秒内跳 300 米以上一定是 GPS 打偏（真实车速到不了），丢掉别让它拽着地图走
-            if (dm0 > 300.0 && nowMs - selfTs < 5000L) {
+            double maxStep="plane".equals(sp.getString("mode","train")) ? 330:139;
+            if (dm0 > Math.max(300,maxStep*(nowMs-selfTs)/1000.0+80) && nowMs - selfTs < 5000L) {
                 return;
             }
             // 和记录时同一套逻辑：站着不动就别跟着 GPS 的十几米漂移抽，动了才平滑跟进
@@ -493,9 +511,7 @@ public class MainActivity extends Activity {
         if (RecordService.running) {
             return;
         }
-        if (map == null) {
-            return;
-        }
+        if (map == null) return;
         map.setSelf(selfLat, selfLon, selfAcc);
         if (map.isFollow()) {
             map.setCenter(selfLat, selfLon);
@@ -503,10 +519,10 @@ public class MainActivity extends Activity {
         if (!mapLoadedTrip && !RecordService.running) {
             mapLoadedTrip = true;
             map.setCenterNow(selfLat, selfLon);
-            map.setFollow(true);
+            if(map!=null) map.setFollow(true);
         }
         if (!RecordService.running && gpsText != null) {
-            gpsText.setText(String.format(Locale.CHINA, "GPS: 已定位  ±%.0f m", selfAcc));
+            gpsText.setText(String.format(Locale.CHINA, "GPS "+quality(selfAcc)+" ±%.0f m", selfAcc));
             gpsText.setTextColor(Ui.ACCENT);
         }
     }
@@ -535,8 +551,9 @@ public class MainActivity extends Activity {
         float llat = sp.getFloat("lastLat", 0f);
         float llon = sp.getFloat("lastLon", 0f);
         if (llat != 0f && llon != 0f) {
-            map.setCenterNow(llat, llon);
+            if(map!=null) map.setCenterNow(llat, llon);
         }
+        if(selfHas) map.setCenterNow(selfLat,selfLon);
         f.addView(map, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -793,6 +810,10 @@ public class MainActivity extends Activity {
                 confirmClearOffline();
             }
         });
+        TextView rescan=Ui.tv(this,"重新统计占用空间",14f,Ui.ACCENT,true);
+        rescan.setPadding(0,dp(12),0,dp(8));
+        rescan.setOnClickListener(v->{OfflineTiles.invalidate(this);refreshOfflineStats();});
+        statCard.addView(rescan);
         statCard.addView(clearOff);
         p.addView(statCard, marginTop(12));
 
@@ -804,14 +825,13 @@ public class MainActivity extends Activity {
                 boolean only = index == 1;
                 sp.edit().putBoolean("offlineOnly", only).apply();
                 TileLoader.offlineOnly = only;
-                map.invalidate();
+                if(map!=null) map.invalidate();
                 Toast.makeText(MainActivity.this, only ? "严格离线：没下过的图会显示空白" : "离线优先：本地没有的图自动联网补",
                         Toast.LENGTH_SHORT).show();
             }
         }));
 
-        refreshOfflineStats();
-        refreshOfflineStats();
+
 
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.VERTICAL);
@@ -831,15 +851,49 @@ public class MainActivity extends Activity {
         return root;
     }
 
+    private boolean scanning,scanFailed;
+    private void displayTiles(String text) {
+        if(offStatsText!=null) offStatsText.setText(text);
+        if(setOffInfo!=null) setOffInfo.setText(text);
+    }
+
     private void refreshOfflineStats() {
-        if (offStatsText == null) {
-            return;
-        }
-        int n = OfflineTiles.count(this);
-        long sz = OfflineTiles.sizeBytes(this);
-        offStatsText.setText(String.format(Locale.CHINA,
-                "共 %d 张 · 占用 %s\n矢量与卫星分开存放，各占一份空间。\n"
-                        + "离线会把地名注记一起存下来，没网也有字。", n, OfflineTiles.human(sz)));
+        String cached=sp.getString("tileSummary",null);
+        boolean dirty=sp.getBoolean("tilesDirty",true);
+        displayTiles(cached==null ? "等待统计…" : cached+(dirty ? "（待更新）":""));
+        if(scanning || OfflineService.running || OfflineTiles.clearing || (!dirty && cached!=null)) return;
+        scanning=true;
+        scanFailed=false;
+        final int generation=OfflineTiles.generation;
+        OfflineTiles.disk.execute(()->{
+            try {
+                String text=OfflineTiles.measure(getApplicationContext());
+                runOnUiThread(()->{
+                    scanning=false;
+                    if(OfflineService.running || OfflineTiles.clearing) return;
+                    if(generation!=OfflineTiles.generation){
+                        if(!isDestroyed()) refreshOfflineStats();
+                        return;
+                    }
+                    sp.edit().putBoolean("tilesDirty",false).putString("tileSummary",text).apply();
+                    if(!isDestroyed()) displayTiles(text);
+                });
+            } catch(Exception e) {
+                runOnUiThread(()->{scanning=false; scanFailed=true; displayTiles("统计失败，请重新统计");});
+            }
+        });
+    }
+
+    private void refreshSummary(){
+        refreshOfflineStats();
+        new Thread(()->{
+            List<Trip> trips=db.listTrips();
+            double sum=0;
+            for(Trip t:trips) sum+=t.distance;
+            String text=String.format(Locale.CHINA,"总里程 %.1f 公里 · %d 段行程 · 首屏布局 %d ms",
+                    sum/1000,trips.size(),sp.getLong("layoutMs",0));
+            runOnUiThread(()->{if(!isDestroyed()) setTag.setText(text);});
+        },"trip-summary").start();
     }
 
     private int[] offLevelRange() {
@@ -857,7 +911,13 @@ public class MainActivity extends Activity {
     }
 
     private void chooseTripForOffline() {
-        List<Trip> trips = db.listTrips();
+        new Thread(()->{
+            List<Trip> trips=db.listTrips();
+            runOnUiThread(()->{if(!isDestroyed() && !isFinishing()) showOfflineRoutes(trips);});
+        },"offline-list").start();
+    }
+
+    private void showOfflineRoutes(List<Trip> trips) {
         if (trips.isEmpty()) {
             Toast.makeText(this, "还没有行程记录，先去录一段", Toast.LENGTH_SHORT).show();
             return;
@@ -878,7 +938,13 @@ public class MainActivity extends Activity {
     }
 
     private void loadTripForOffline(Trip trip) {
-        List<TrackPoint> raw = db.getPoints(trip.id);
+        new Thread(()->{
+            List<TrackPoint> raw=db.getPoints(trip.id);
+            runOnUiThread(()->{ if(!isDestroyed()) setOfflineRoute(trip,raw); });
+        },"offline-route").start();
+    }
+
+    private void setOfflineRoute(Trip trip,List<TrackPoint> raw) {
         if (raw.size() < 2) {
             Toast.makeText(this, "这段行程没有轨迹点", Toast.LENGTH_SHORT).show();
             return;
@@ -1064,7 +1130,12 @@ public class MainActivity extends Activity {
         return new int[]{6, 10};
     }
 
+    private int planRequest;
+    private Thread planning;
     private void estimateOffline() {
+        int request=++planRequest;
+        if(planning!=null) planning.interrupt();
+        offPlanCount=-1;
         if (offKind == 1 && offPts == null) {
             return;
         }
@@ -1087,7 +1158,7 @@ public class MainActivity extends Activity {
         final int zmin = offPlanZmin, zmax = offPlanZmax;
         final double buffer = offBuffer();
         final int mode = offMode;
-        new Thread(new Runnable() {
+        planning=new Thread(new Runnable() {
             @Override
             public void run() {
                 final List<int[]> plan = kind == 1
@@ -1097,7 +1168,9 @@ public class MainActivity extends Activity {
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
+                        if(request!=planRequest || isDestroyed()) return;
                         offPlanCount = n;
+                        if(n>400000){offEstimateText.setText("超过 40 万张，请缩小范围或降低层级");return;}
                         if (n == 0) {
                             offEstimateText.setText("该范围没有可用瓦片，请换一个范围");
                             return;
@@ -1110,10 +1183,15 @@ public class MainActivity extends Activity {
                     }
                 });
             }
-        }).start();
+        },"tile-estimate");
+        planning.start();
     }
 
     private void startOfflineDownload() {
+        if(OfflineTiles.clearing || offPlanCount>400000) {
+            Toast.makeText(this,OfflineTiles.clearing ? "正在清理，请稍后再试":"请缩小下载范围",Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (offPlanCount <= 0) {
             Toast.makeText(this, "请先选择下载范围", Toast.LENGTH_SHORT).show();
             return;
@@ -1154,19 +1232,37 @@ public class MainActivity extends Activity {
     }
 
     private void confirmClearOffline() {
-        new AlertDialog.Builder(this)
-                .setTitle("清理离线底图")
-                .setMessage(String.format(Locale.CHINA, "将删除已下载的 %d 张底图，不可恢复。确定继续？",
-                        OfflineTiles.count(this)))
-                .setNegativeButton("取消", null)
-                .setPositiveButton("清理", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface d, int which) {
-                        OfflineTiles.clear(MainActivity.this);
-                        refreshOfflineStats();
-                        Toast.makeText(MainActivity.this, "已清理", Toast.LENGTH_SHORT).show();
+        String[] options={"当前地图范围内的完整瓦片（两种底图）","全部矢量地图","全部卫星地图","全部离线地图"};
+        new AlertDialog.Builder(this).setTitle("选择清理范围").setItems(options,(dialog,index)->{
+            double[] bounds=index==0 ? map.getBounds():null;
+            if(index==0 && (map.getWidth()==0 || bounds==null)) {
+                Toast.makeText(this,"请先打开地图并选择范围",Toast.LENGTH_LONG).show();return;
+            }
+            String area=bounds==null ? "" : String.format(Locale.CHINA,"\n%.3f, %.3f 至 %.3f, %.3f",bounds[0],bounds[1],bounds[2],bounds[3]);
+            new AlertDialog.Builder(this).setTitle("确认清理？").setMessage(options[index]+area+"\n删除后不可恢复。")
+                .setNegativeButton("取消",null).setPositiveButton("清理",(d,i)->{
+                    if(OfflineService.running || OfflineTiles.clearing) {
+                        Toast.makeText(this,"请等下载或清理完成",Toast.LENGTH_SHORT).show();return;
                     }
+                    OfflineTiles.clearing=true;
+                    OfflineTiles.invalidate(this);
+                    displayTiles("正在清理…");
+                    OfflineTiles.disk.execute(()->{
+                        String result;
+                        try { result="已删除 "+OfflineTiles.clear(this,index==1?0:index==2?1:-1,bounds)+" 个文件"; }
+                        catch(Exception e){result="部分文件未能清理";}
+                        final String message=result;
+                        runOnUiThread(()->{
+                            OfflineTiles.clearing=false;
+                            OfflineTiles.invalidate(this);
+                            if(!isDestroyed()){
+                                refreshOfflineStats();
+                                Toast.makeText(this,message,Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    });
                 }).show();
+        }).show();
     }
 
     private void refreshOfflineProgress() {
@@ -1174,6 +1270,12 @@ public class MainActivity extends Activity {
             return;
         }
         boolean running = OfflineService.running;
+        if (running && OfflineService.total==0){
+            offProgressText.setText("正在准备下载…");
+            offStartBtn.setText("停止下载");
+            offProgressKey="planning";
+            return;
+        }
         if (running) {
             String want = String.format(Locale.CHINA, "run:%d:%d:%d:%d", OfflineService.done,
                     OfflineService.total, OfflineService.failed, OfflineService.bytes);
@@ -1266,7 +1368,7 @@ public class MainActivity extends Activity {
             public void onSelect(int index) {
                 mapMode = index;
                 sp.edit().putInt("mapMode", index).apply();
-                map.setMode(index);
+                if(map!=null) map.setMode(index);
             }
         }));
 
@@ -1279,8 +1381,8 @@ public class MainActivity extends Activity {
             }
         }));
         TextView libTip = Ui.tv(this, String.format(Locale.CHINA,
-                "车停下时在本地车站库里找 %.0f 米内最近的站（内置 %d 个客运站，不联网、不上传坐标），"
-                        + "直接起名「信阳站」这种；关掉就退回按位置查地名。", StationLib.RADIUS, StationLib.size()), 12f, Ui.SUB, false);
+                "火车停站时查找 1 公里内的车站，其他地面出行查找 %.0f 米内的车站（%s），"
+                        + "直接起名「信阳站」这种；关掉就退回按位置查地名。", StationLib.RADIUS, StationLib.size()>0 ? "内置 "+StationLib.size()+" 个客运站":"车站库加载中"), 12f, Ui.SUB, false);
         libTip.setPadding(dp(4), dp(8), dp(4), 0);
         p.addView(libTip);
 
@@ -1333,7 +1435,7 @@ public class MainActivity extends Activity {
             public void onSelect(int index) {
                 camFrame = index == 0 ? 0.12 : (index == 1 ? 0.20 : 0.30);
                 sp.edit().putFloat("camFrame", (float) camFrame).apply();
-                map.setCamParams(camFrame, camStep, camZoom);
+                if(map!=null) map.setCamParams(camFrame, camStep, camZoom);
             }
         }));
         p.addView(segmented(new String[]{"每帧 25 m", "每帧 40 m", "每帧 70 m"},
@@ -1342,7 +1444,7 @@ public class MainActivity extends Activity {
             public void onSelect(int index) {
                 camStep = index == 0 ? 25.0 : (index == 1 ? 40.0 : 70.0);
                 sp.edit().putFloat("camStep", (float) camStep).apply();
-                map.setCamParams(camFrame, camStep, camZoom);
+                if(map!=null) map.setCamParams(camFrame, camStep, camZoom);
             }
         }));
         p.addView(segmented(new String[]{"15 级", "16 级", "17 级"},
@@ -1351,7 +1453,7 @@ public class MainActivity extends Activity {
             public void onSelect(int index) {
                 camZoom = index == 0 ? 15 : (index == 1 ? 16 : 17);
                 sp.edit().putInt("camZoom", camZoom).apply();
-                map.setCamParams(camFrame, camStep, camZoom);
+                if(map!=null) map.setCamParams(camFrame, camStep, camZoom);
             }
         }));
         TextView camTip = Ui.tv(this, "跟框＝蓝点在屏幕中间多大的范围里晃、地图不动；调紧地图更稳，但一挪就是整屏滑一段；"
@@ -1664,6 +1766,11 @@ public class MainActivity extends Activity {
         handler.postDelayed(new Runnable() {
             @Override
             public void run() {
+                if(isDestroyed() || isFinishing()) return;
+                if(RecordService.running && RecordService.tripId==tid) {
+                    handler.postDelayed(this,250);
+                    return;
+                }
                 mapLoadedTrip = false;      // 刚结束的这趟，地图重新按新行程取点（含停站标点）
                 update();
                 // 结束就直接把"本次行程"摊开给人看：起终点、里程用时、最高/均速、停站与途经站
@@ -1674,7 +1781,7 @@ public class MainActivity extends Activity {
                     startActivity(it);
                 }
             }
-        }, 1400);       // 等落库和终点停站补记跑完，详情页打开就是最终数字
+        }, 250);
     }
 
     private void toggle() {
@@ -1688,20 +1795,36 @@ public class MainActivity extends Activity {
                     Manifest.permission.ACCESS_COARSE_LOCATION}, 100);
             return;
         }
+        long previous=sp.getLong("activeTrip",-1L);
+        if(previous>0 && db.getTrip(previous)!=null){
+            new AlertDialog.Builder(this).setTitle("上次记录意外中断")
+                .setMessage("可继续上次行程，或保留已保存的定位点并开始新行程。")
+                .setPositiveButton("继续记录",(d,i)->beginRecording(previous))
+                .setNegativeButton("新行程",(d,i)->beginRecording(-1L))
+                .setNeutralButton("取消",null).show();
+            return;
+        }
+        beginRecording(-1L);
+    }
+
+    private void beginRecording(long resumeId){
+        if(RecordService.running) return;
         Intent i = new Intent(this, RecordService.class).setAction(RecordService.ACTION_START);
+        i.putExtra("resumeId",resumeId);
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(i);
         } else {
             startService(i);
         }
         startSelfLocation();
-        map.setFollow(true);
-        if (selfHas) {
+        if(map!=null) map.setFollow(true);
+        if (selfHas && map!=null) {
             map.setCenterNow(selfLat, selfLon);
             if (map.getZoom() < 16) {
                 map.zoomIn();
             }
         }
+        handler.removeCallbacks(refresh);
         handler.postDelayed(refresh, 400);
     }
 
@@ -1723,22 +1846,11 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         gauge.setMax(gaugeMax);
-        map.setMode(mapMode);
-        map.setCamParams(camFrame, camStep, camZoom);
+        if(map!=null) map.setMode(mapMode);
+        if(map!=null) map.setCamParams(camFrame, camStep, camZoom);
         TileLoader.offlineOnly = sp.getBoolean("offlineOnly", false);
-        if (setTag != null) {
-            double total = 0;
-            for (Trip t : db.listTrips()) {
-                total += t.distance;
-            }
-            setTag.setText(String.format(Locale.CHINA, "总里程  %.1f 公里 · 共 %d 段行程",
-                    total / 1000.0, db.listTrips().size()));
-        }
-        if (setOffInfo != null) {
-            setOffInfo.setText(String.format(Locale.CHINA, "已下载 %d 张 · 占用 %s",
-                    OfflineTiles.count(this), OfflineTiles.human(OfflineTiles.sizeBytes(this))));
-        }
-        refreshOfflineStats();
+        if(tab==TAB_SET) refreshSummary();
+        if(tab==TAB_OFF) refreshOfflineStats();
         startSelfLocation();
         handler.removeCallbacks(refresh);
         handler.post(refresh);
@@ -1760,6 +1872,10 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {
         }
         selfLocating = false;
+    }
+
+    private String quality(float acc) {
+        return acc<=0 ? "精度未知":acc<=10 ? "良好":acc<=30 ? "一般":"较弱";
     }
 
     private void update() {
@@ -1794,7 +1910,7 @@ public class MainActivity extends Activity {
         }
         gauge.setValue(kmh);
         // 低速留一位小数：原来 %.0f 会把 4 km/h 以下的真实速度抹成 0，看着像"车没动"
-        numSpeed.setText(kmh < 9.95f ? String.format(Locale.CHINA, "%.1f", kmh)
+        if(numSpeed!=null) numSpeed.setText(kmh < 9.95f ? String.format(Locale.CHINA, "%.1f", kmh)
                 : String.format(Locale.CHINA, "%.0f", kmh));
 
         long elapsed = rec ? RecordService.elapsedMs() : 0;
@@ -1806,12 +1922,13 @@ public class MainActivity extends Activity {
         dashDist.setText(Ui.km(dist));
         dashMax.setText(Ui.kmh(max));
         dashAvg.setText(String.format(Locale.CHINA, "%.0f", avg));
-        numTime.setText(Ui.duration(elapsed));
-        numDist.setText(Ui.km(dist));
-        numMax.setText(Ui.kmh(max));
-        numAvg.setText(String.format(Locale.CHINA, "%.0f", avg));
+        if(numTotal!=null) numTotal.setText("本次里程 "+Ui.km(dist)+" 公里");
+        if(numTime!=null) numTime.setText(Ui.duration(elapsed));
+        if(numDist!=null) numDist.setText(Ui.km(dist));
+        if(numMax!=null) numMax.setText(Ui.kmh(max));
+        if(numAvg!=null) numAvg.setText(String.format(Locale.CHINA, "%.0f", avg));
 
-        mapNow.setText(String.format(Locale.CHINA, "%.0f", kmh));
+        if(mapNow!=null) mapNow.setText(String.format(Locale.CHINA, "%.0f", kmh));
         // 停站：次数 + 站名 + 现在停着还是走着
         int stops = rec ? RecordService.stopCount : 0;
         long stopFor = (rec && RecordService.stopStartTs > 0)
@@ -1843,10 +1960,13 @@ public class MainActivity extends Activity {
                 ? String.format(Locale.CHINA, " · 断档 %d 段%s", gaps,
                 gapKm >= 0.05 ? String.format(Locale.CHINA, " 约 %.1f km 未记", gapKm) : "")
                 : "";
-        mapInfo.setText(String.format(Locale.CHINA, "距离 %s · 时间 %s · 平均 %.0f · 最高 %.0f%s",
+        if(mapInfo!=null) mapInfo.setText(String.format(Locale.CHINA, "距离 %s · 时间 %s · 平均 %.0f · 最高 %.0f%s",
                 Ui.km(dist), Ui.duration(elapsed), avg, max, gapTxt));
 
-        if (rec && RecordService.lat != 0) {
+        if(rec && RecordService.storageError){
+            gpsText.setText("存储写入失败，正在重试");
+            gpsText.setTextColor(Ui.WARN);
+        } else if (rec && RecordService.lat != 0) {
             long lost = RecordService.lastFixTs > 0
                     ? (System.currentTimeMillis() - RecordService.lastFixTs) / 1000 : 0;
             if (!bgLocationGranted()) {
@@ -1857,7 +1977,7 @@ public class MainActivity extends Activity {
                 gpsText.setText(String.format(Locale.CHINA, "GPS: 信号中断 %d 秒（这段是直连）", lost));
                 gpsText.setTextColor(Ui.WARN);
             } else {
-                gpsText.setText(String.format(Locale.CHINA, "GPS: 已定位  ±%.0f m  %d 颗卫星",
+                gpsText.setText(String.format(Locale.CHINA, "GPS "+quality(RecordService.acc)+" ±%.0f m · %d 星",
                         RecordService.acc, RecordService.satsUsed));
                 gpsText.setTextColor(Ui.ACCENT);
             }
@@ -1871,7 +1991,7 @@ public class MainActivity extends Activity {
             gpsText.setText("GPS: 正在搜星…");
             gpsText.setTextColor(Ui.WARN);
         } else if (selfHas) {
-            gpsText.setText(String.format(Locale.CHINA, "GPS: 已定位  ±%.0f m", selfAcc));
+            gpsText.setText(String.format(Locale.CHINA, "GPS "+quality(selfAcc)+" ±%.0f m", selfAcc));
             gpsText.setTextColor(Ui.ACCENT);
         } else {
             gpsText.setText("GPS: 未激活");
@@ -1890,7 +2010,11 @@ public class MainActivity extends Activity {
             }
         }
 
+        if(tab==TAB_SET && !OfflineService.running && !scanning && !OfflineTiles.clearing
+                && sp.getBoolean("tilesDirty",false) && !scanFailed) refreshOfflineStats();
         if (tab == TAB_OFF) {
+            if(!OfflineService.running && !scanning && !OfflineTiles.clearing && !scanFailed
+                    && sp.getBoolean("tilesDirty",false)) refreshOfflineStats();
             refreshOfflineProgress();
         }
         if (tab == TAB_MAP) {
@@ -1918,24 +2042,33 @@ public class MainActivity extends Activity {
                 mapLoadedTrip = true;
                 if (selfHas) {
                     map.setCenterNow(selfLat, selfLon);
-                    map.setFollow(true);
+                    if(map!=null) map.setFollow(true);
                 } else {
-                    List<Trip> trips = db.listTrips();
-                    if (!trips.isEmpty()) {
-                        long tid = trips.get(0).id;
-                        List<TrackPoint> p = db.getPoints(tid);
-                        map.setPoints(TrackStats.compute(p, 0, db.getPlace(tid).mode).points);
-                        map.setStops(db.marks(tid, db.getPlace(tid).mode));
-                        map.fitBounds();
-                    } else {
-                        map.setStops(null);
-                    }
+                    final int request=++mapRequest;
+                    new Thread(()->{
+                        List<Trip> trips=db.listTrips();
+                        if(trips.isEmpty()) return;
+                        long tid=trips.get(0).id;
+                        String mode=db.getPlace(tid).mode;
+                        TrackStats st=TrackStats.compute(db.getPoints(tid),0,mode);
+                        List<StopMark> marks=db.marks(tid,mode);
+                        runOnUiThread(()->{
+                            if(isDestroyed() || request!=mapRequest || selfHas || RecordService.running) return;
+                            map.setPoints(st.points);
+                            map.setStops(marks);
+                            map.fitBounds();
+                        });
+                    },"map-preview").start();
                 }
             }
         }
     }
 
     private void confirmClear() {
+        if(RecordService.running){
+            Toast.makeText(this,"请先结束录制",Toast.LENGTH_SHORT).show();
+            return;
+        }
         new AlertDialog.Builder(this)
                 .setTitle("清除全部行程")
                 .setMessage("将删除本机保存的所有行程与轨迹点，不可恢复。确定继续？")
@@ -1943,10 +2076,17 @@ public class MainActivity extends Activity {
                 .setPositiveButton("清除", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int which) {
-                        getWritableDbClear();
-                        Toast.makeText(MainActivity.this, "已清除", Toast.LENGTH_SHORT).show();
-                        mapLoadedTrip = false;
-                        update();
+                        new Thread(()->{
+                            getWritableDbClear();
+                            runOnUiThread(()->{
+                                if(isDestroyed()) return;
+                                Toast.makeText(MainActivity.this,"已清除",Toast.LENGTH_SHORT).show();
+                                mapLoadedTrip=false;
+                                if(map!=null){map.setPoints(new ArrayList<TrackPoint>());map.setStops(null);}
+                                refreshSummary();
+                                update();
+                            });
+                        },"clear-trips").start();
                     }
                 }).show();
     }
@@ -1960,8 +2100,9 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(refresh);
+        if(planning!=null) planning.interrupt();
         try {
-            unregisterReceiver(fixReceiver);
+            if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0) unregisterReceiver(fixReceiver);
         } catch (Exception ignored) {
         }
         super.onDestroy();

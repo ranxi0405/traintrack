@@ -44,10 +44,23 @@ public class TripDetailActivity extends Activity {
         db = new TrackDb(this);
         justNow = getIntent().getBooleanExtra("just", false);
         long id = getIntent().getLongExtra("trip_id", -1L);
+        TextView progress=Ui.tv(this,"正在整理行程…",16f,Ui.TEXT,false);
+        progress.setGravity(android.view.Gravity.CENTER);
+        progress.setBackgroundColor(Ui.BG);
+        setContentView(progress);
+        new Thread(()->{
+            try { loadTrip(id); }
+            catch(RuntimeException e) {
+                android.util.Log.e("TT","trip load failed",e);
+                runOnUiThread(()->{if(!isDestroyed()) progress.setText("读取行程失败，请返回重试");});
+            }
+        },"trip-detail").start();
+    }
+
+    private void loadTrip(long id) {
         trip = id > 0 ? db.getTrip(id) : null;
         if (trip == null) {
-            Toast.makeText(this, "行程不存在", Toast.LENGTH_SHORT).show();
-            finish();
+            runOnUiThread(()->{Toast.makeText(this,"行程不存在",Toast.LENGTH_SHORT).show(); finish();});
             return;
         }
         List<TrackPoint> pts = db.getPoints(trip.id);
@@ -55,7 +68,8 @@ public class TripDetailActivity extends Activity {
         stats = TrackStats.compute(pts, 5 * 60 * 1000L, db.getPlace(trip.id).mode);
         // 停站以录制时落库的记录为准（带准确的停车/发车时刻）
         storedStops = stats.flight ? new java.util.ArrayList<StopRow>() : db.listStops(trip.id);
-        if (!stats.flight && storedStops.isEmpty()) {
+        boolean active=RecordService.running && RecordService.tripId==trip.id;
+        if (!active && !stats.flight && storedStops.isEmpty()) {
             // 老行程录制时还没这张表：把轨迹里认出来的停站补落库，之后就都有记录了
             for (StopEvent e : stats.events) {
                 if (e.kind != StopEvent.KIND_STOP) {
@@ -72,14 +86,17 @@ public class TripDetailActivity extends Activity {
             storedStops = db.listStops(trip.id);
         }
         // 打开详情时按最新清洗规则回写统计，保证列表与详情一致
-        if (trip.endTs > 0 && stats.points.size() >= 2) {
+        if (!active && trip.endTs > 0 && stats.points.size() >= 2) {
             db.updateTrip(trip.id, trip.endTs, stats.distance,
                     stats.maxKmh / 3.6f, stats.avgKmh / 3.6f, stats.points.size(),
                     stats.movingMs, storedStops.isEmpty() ? stats.stopCount() : storedStops.size());
             trip = db.getTrip(trip.id);
         }
-        setContentView(buildUi());
-        fillStopNames();
+        runOnUiThread(()->{
+            if(isDestroyed() || isFinishing() || trip==null) return;
+            setContentView(buildUi());
+            fillStopNames();
+        });
     }
 
     private int dp(float v) {
@@ -190,6 +207,10 @@ public class TripDetailActivity extends Activity {
         r3.addView(statCell("行驶时间", Ui.duration(stats.movingMs), true));
         if (!stats.flight) r3.addView(statCell("停站次数", String.valueOf(storedStops.isEmpty() ? stats.stopCount() : storedStops.size()), true));
         card.addView(r3);
+        TextView breakdown=Ui.tv(this,"定位里程 "+Ui.km(stats.distance-stats.estimatedDistance)
+            +" km  ·  断星推算 "+Ui.km(stats.estimatedDistance)+" km",13f,Ui.SUB,false);
+        breakdown.setPadding(0,dp(12),0,0);
+        card.addView(breakdown);
         TextView extra = Ui.tv(this, String.format(Locale.CHINA, "轨迹点 %d · 隧道补点 %d · 丢星段 %d",
                 stats.points.size(), stats.interpCount, stats.gapCount), 11f, Ui.SUB, false);
         extra.setPadding(0, dp(12), 0, 0);
@@ -599,29 +620,31 @@ public class TripDetailActivity extends Activity {
         parent.addView(t);
     }
 
-    private void doGpx() {
-        ExportUtil.Result r = ExportUtil.exportGpx(this, trip, stats.points);
-        if (r.ok) {
-            Toast.makeText(this, "已导出：" + r.display, Toast.LENGTH_LONG).show();
-        } else {
-            Toast.makeText(this, "导出失败：" + r.error, Toast.LENGTH_LONG).show();
-        }
-    }
-
-    private void doCsv() {
-        // 导出库里原样的点：清洗后的点会掩盖数据本身的毛病，出问题不好查
-        List<TrackPoint> raw = null;
-        try {
-            raw = db.getPoints(trip.id);
-        } catch (Throwable ignored) {
-        }
-        List<TrackPoint> use = (raw == null || raw.size() < 2) ? stats.points : raw;
-        ExportUtil.Result r = ExportUtil.exportCsv(this, trip, use, storedStops, use == raw);
-        if (r.ok) {
-            Toast.makeText(this, "已导出：" + r.display, Toast.LENGTH_LONG).show();
-        } else {
-            Toast.makeText(this, "导出失败：" + r.error, Toast.LENGTH_LONG).show();
-        }
+    private void doGpx() { exportTrack(false); }
+    private void doCsv() { exportTrack(true); }
+    private boolean exporting;
+    private void exportTrack(boolean csv) {
+        if(exporting) return;
+        exporting=true;
+        Toast.makeText(this,"正在导出…",Toast.LENGTH_SHORT).show();
+        new Thread(()->{
+            String message;
+            try {
+                ExportUtil.Result result;
+                if(csv){
+                    List<TrackPoint> raw=db.getPoints(trip.id);
+                    result=ExportUtil.exportCsv(this,trip,raw,storedStops,true);
+                } else result=ExportUtil.exportGpx(this,trip,stats.points);
+                message=result.ok ? "已导出："+result.display : "导出失败："+result.error;
+            } catch(RuntimeException ex) {
+                message="导出失败，请检查存储空间";
+            }
+            final String text=message;
+            runOnUiThread(()->{
+                exporting=false;
+                if(!isDestroyed()) Toast.makeText(this,text,Toast.LENGTH_LONG).show();
+            });
+        },"trip-export").start();
     }
 
     private void doShare() {

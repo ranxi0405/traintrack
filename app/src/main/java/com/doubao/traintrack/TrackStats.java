@@ -8,9 +8,33 @@ import java.util.List;
  * 轨迹分析：清洗 → 平滑 → 隧道补点 → 里程/用时/速度 → 分段 → 停车与发车事件
  */
 class TrackStats {
+    // Require at least four observations spanning three seconds, independent of sampling rate.
+    static final class PeakWindow {
+        private final long[] times=new long[64];
+        private final float[] values=new float[64];
+        private int size,head;
+        void clear(){size=head=0;}
+        float add(long time,float value){
+            if(size>0 && (time<=times[head] || time-times[head]>5000)) clear();
+            head=(head+1)%64;
+            times[head]=time;
+            values[head]=value;
+            size=Math.min(size+1,64);
+            float low=value;
+            for(int k=1;k<size;k++){
+                int pos=(head-k+64)%64;
+                low=Math.min(low,values[pos]);
+                if(k>=3 && time-times[pos]>=3000) return low;
+            }
+            return 0;
+        }
+    }
+
+    static final String REVISION="1.11.7";
     boolean flight;
     List<TrackPoint> points = new ArrayList<>();   // 处理后（含补点、速度已平滑）
-    double distance;                               // 米
+    double distance;
+    double estimatedDistance;                               // 米
     long durationMs;
     long movingMs;
     float maxKmh;
@@ -52,7 +76,14 @@ class TrackStats {
         // 1. 清洗：精度太差、瞬移跳点
         ArrayList<TrackPoint> kept = new ArrayList<>();
         int jumps = 0;
-        for (TrackPoint q : rawIn) {
+        List<TrackPoint> ordered = new ArrayList<>(rawIn);
+        ordered.sort((a,b) -> Long.compare(a.ts,b.ts));
+        for (TrackPoint raw : ordered) {
+            // Rebuild missing spans from real fixes. Old predictions can overlap new fixes.
+            if (raw.interp && !raw.gap) continue;
+            TrackPoint q = new TrackPoint(raw.ts, raw.lat, raw.lon, raw.alt, raw.speed,
+                    raw.bearing, raw.acc, raw.interp);
+            q.gap = raw.gap;
             // 精度 60 米以上、又不是补点的，一律不进统计：
             // 城市里就是它们把位置拽出一百多米再拽回来，里程和最高速全被它们刷坏
             if (!q.interp && q.acc > 60f) {
@@ -66,7 +97,7 @@ class TrackStats {
                 }
                 double d = Geo.distance(prev.lat, prev.lon, q.lat, q.lon);
                 double v = d / (dt / 1000.0);
-                if (dt < 800 && d < 1.5) {
+                if (dt < 350 || (dt < 800 && d < 1.5)) {
                     continue;               // 同一定位被重复投递的帧
                 }
                 // 这一帧最多能走多远：3 倍精度，或参考车速的 2.5 倍再加 30 米（高铁断档恢复也放行）
@@ -75,7 +106,7 @@ class TrackStats {
                 // 位移速度超过物理可能（火车、汽车 500 km/h 就离谱；飞机巡航 900 必须放行）就算跳点
                 if (plane) allow = flightAllowance(q.acc, Math.max(prev.kmh(), q.kmh()), dt / 1000.0);
                 double vMaxMS = plane ? 330.0 : 139.0;
-                if (v > vMaxMS || d > allow) {
+                if (v > vMaxMS || (d > allow && (prev.kmh()>1 || q.kmh()>1 || dt>4000))) {
                     jumps++;
                     if (jumps < 3) {
                         continue;
@@ -104,6 +135,7 @@ class TrackStats {
             TrackPoint prev = kept.get(i - 1);
             long dt = p.ts - prev.ts;
             double d = Geo.distance(prev.lat, prev.lon, p.lat, p.lon);
+            if(p.gap) { lastK=0; continue; }
             if (p.speed <= 0.05f && dt > 0) {
                 p.speed = (float) (d / (dt / 1000.0));
             }
@@ -121,7 +153,7 @@ class TrackStats {
                 gpsK = Math.min(posK, capK);
             }
             double dvMax = Math.max(40.0, 15.0 * (dt / 1000.0));
-            if (!plane && lastK > 1.0 && Math.abs(gpsK - lastK) > dvMax) {
+            if (!plane && !p.gap && lastK > 1.0 && Math.abs(gpsK - lastK) > dvMax) {
                 double step = Math.max(20.0, 7.5 * (dt / 1000.0));
                 gpsK = Math.max(0.0, lastK + (gpsK > lastK ? step : -step));
             }
@@ -175,11 +207,21 @@ class TrackStats {
                 }
             }
             if (k == 0) {                // 这一带全是长帧，沿用上一帧
-                vp[i] = i > 0 ? vp[i - 1] : 0f;
+                vp[i] = i > 0 && !c.gap ? vp[i - 1] : 0f;
                 continue;
             }
             Arrays.sort(buf, 0, k);
             vp[i] = buf[k / 2];
+            // Compare path speed against net progress over a short window.
+            int left=i, right=i;
+            while(left>0 && !kept.get(left).gap && c.ts-kept.get(left-1).ts<=5000) left--;
+            while(right+1<n && !kept.get(right+1).gap && kept.get(right+1).ts-c.ts<=5000) right++;
+            TrackPoint a=kept.get(left), b=kept.get(right);
+            double seconds=(b.ts-a.ts)/1000.0;
+            if(seconds>=4) {
+                float net=(float)(Geo.distance(a.lat,a.lon,b.lat,b.lon)*3.6/seconds);
+                if (vp[i]>net*1.25f+10f) vp[i]=net;
+            }
         }
         // GPS 速度先做 5 点中值去掉单帧毛刺，再和位移速度合流
         float[] gsm = new float[n];
@@ -204,9 +246,25 @@ class TrackStats {
                 // 位置在动时，GPS 报 0（隧道、丢星）也不许把曲线压平；报得太离谱则按位移封顶
                 v = Math.max(ps, Math.min(g, ps * 1.35f + 8f));
             }
+            // Buffered fixes can arrive in a burst with compressed timestamps.
+            // Prefer the receiver median when position speed alone spikes.
+            if (g>3 && ps>g*1.3f+12) v=g;
             sp[i] = Math.min(capK, v);
         }
         // 正向、反向各一遍低通，再来一次三点加权：落到屏幕上的是连贯曲线，不是锯齿
+        if (!plane) {
+            // A short position burst must be supported by sustained motion on both sides.
+            float[] original=sp.clone();
+            for(int i=0;i<n;i++) {
+                int k=0;
+                for(int j=Math.max(0,i-LIM);j<=Math.min(n-1,i+LIM);j++)
+                    if(Math.abs(kept.get(j).ts-kept.get(i).ts)<=20000L) buf[k++]=original[j];
+                if(k<12) continue;
+                Arrays.sort(buf,0,k);
+                float median=buf[k/2];
+                if(original[i]>median*1.25f+25) sp[i]=median;
+            }
+        }
         float ema = sp[0];
         for (int i = 0; i < n; i++) {
             if (kept.get(i).gap) {
@@ -269,10 +327,12 @@ class TrackStats {
             TrackPoint cur = kept.get(i);
             long dt = cur.ts - prev.ts;
             boolean moving = prev.kmh() > 3f || cur.kmh() > 3f;
-            // 断档重锚的那一跨也补：两头都在正常跑（>20 km/h）就按匀速插值，
-            // 图上不再留一段直连空档，里程也照算（武昌→岳阳 05:36 那段 132 秒 / 4.1 km 就是这样）。
+            // 断档重锚仅在两端速度、位移与时间相符时补点。
             // 两头只要有一头是停着或慢走，说明这段可能真停过，不补，免得把停车画成行车。
-            boolean bridge = !cur.gap || (dt <= 180000L && prev.kmh() > 20f && cur.kmh() > 20f);
+            double spanSpeed = Geo.distance(prev.lat,prev.lon,cur.lat,cur.lon)*3600.0/dt;
+            boolean bridge = (!cur.gap || (prev.kmh()>20 && cur.kmh()>20))
+                    && spanSpeed <= Math.min(capK, Math.max(prev.kmh(),cur.kmh())*1.6+20);
+            if (dt>5000 && (!bridge || dt>180000 || !moving)) {cur.gap=true; s.gapCount++;}
             if (dt > 5000 && dt <= 180000 && moving && bridge) {
                 s.gapCount++;
                 int steps = (int) Math.ceil(dt / 2000.0);
@@ -293,6 +353,7 @@ class TrackStats {
                             true));
                     s.interpCount++;
                 }
+                cur.gap=false;
             }
             pts.add(cur);
         }
@@ -304,12 +365,9 @@ class TrackStats {
         s.durationMs = Math.max(0, t1 - t0);
         double dist = 0;
         long moving = 0;
-        // 最高速要"撑得住 4 秒"：把每个点放进"最近四帧的最小值"里，单帧 194 那种毛刺进不来。
-        // 1.9.8 只有顶栏走这条口径，分段峰还按单点算，于是出现"顶部 220、分段峰 304"互相打脸。
-        // 现在分段峰也读 vrun，顶部与分段天然一致，不可能再出现分段峰大于总峰。
-        int fourN = 0;
-        float[] four = new float[4];
+        PeakWindow peak=new PeakWindow();
         float[] vq = new float[pts.size()];
+        double[] accepted = new double[pts.size()];
         float[] vrun = new float[pts.size()];
         for (int i = 1; i < pts.size(); i++) {
             TrackPoint a = pts.get(i - 1);
@@ -318,16 +376,10 @@ class TrackStats {
             long dt = b.ts - a.ts;
             // 这一帧理论最多能走多远，超出的不计里程（还没滤干净的跳点）
             double allow = Math.max(30.0, Math.max(a.kmh(), b.kmh()) / 3.6 * (dt / 1000.0) * 2.0 + 25.0);
-            if (b.gap) {
-                // 断档重锚：这一跨按"物理上能不能跑到"判里程（45 分钟没信号但真跑了 50 公里要算），
-                // 但最高速的四帧窗口不能跨过断档，否则断档前后的速度会被拼成一个假峰值
-                fourN = 0;
-                if (d > allow) {
-                    d = 0;
-                }
-            } else if (d < 0.6 || d > allow) {
-                d = 0;                           // 静止抖动 / 残留跳点
-            }
+            boolean estimate=(a.interp && !a.gap) || b.interp || dt>5000;
+            if (b.gap || d < 0.6 || d > allow) d=0;
+            if (estimate) s.estimatedDistance+=d;
+            accepted[i]=d;
             dist += d;
             // 速度要和位移对得上：位置没挪却报高速的，一律按位移算，别让它顶成最高速
             float vKmh = b.kmh();
@@ -337,15 +389,12 @@ class TrackStats {
                     vKmh = posKmh;
                 }
             }
-            if (vKmh >= 5f) {
+            if (!b.gap && vKmh >= 5f) {
                 moving += dt;
             }
             vq[i] = vKmh;
-            four[fourN & 3] = vKmh;
-            fourN++;
-            if (fourN >= 4) {
-                vrun[i] = Math.min(Math.min(four[0], four[1]), Math.min(four[2], four[3]));
-            }
+            if (estimate || b.gap) {peak.clear(); continue;}
+            vrun[i]=peak.add(b.ts,vKmh);
         }
         float maxK = 0;
         for (int i = 0; i < pts.size(); i++) {
@@ -371,7 +420,7 @@ class TrackStats {
         s.avgKmh = s.durationMs > 0 ? (float) (dist / (s.durationMs / 1000.0) * 3.6) : 0f;
         s.movingAvgKmh = moving > 0 ? (float) (dist / (moving / 1000.0) * 3.6) : 0f;
         // 平均按位移累计算、峰值按帧算：偶尔峰值少了一帧，屏幕上就会出现"平均 > 最高"这种自相矛盾
-        if (s.movingAvgKmh > s.maxKmh) {
+        if (s.movingAvgKmh > s.maxKmh && s.estimatedDistance==0 && moving>=4000 && s.maxKmh>0) {
             s.maxKmh = Math.min(maxCap, s.movingAvgKmh);
         }
 
@@ -382,11 +431,10 @@ class TrackStats {
         float segMax = 0;
         for (int i = 1; i < pts.size(); i++) {
             TrackPoint b = pts.get(i);
-            double d = Geo.distance(pts.get(i - 1).lat, pts.get(i - 1).lon, b.lat, b.lon);
-            if (d < 0.6 || b.gap) {
-                d = 0;
-            }
-            if (b.ts - seg.startTs >= windowMs) {
+            double d = accepted[i];
+            segDist+=d;
+            segMax=Math.max(segMax,Math.min(s.maxKmh,vrun[i]));
+            if (b.ts - seg.startTs >= windowMs && i<pts.size()-1) {
                 seg.endTs = b.ts;
                 seg.distance = segDist;
                 seg.maxKmh = segMax;
@@ -398,10 +446,6 @@ class TrackStats {
                 segDist = 0;
                 segMax = 0;
             }
-            segDist += d;
-            if (vrun[i] > segMax) {
-                segMax = vrun[i];
-            }
         }
         seg.endTs = t1;
         seg.distance = segDist;
@@ -412,11 +456,15 @@ class TrackStats {
 
         if (plane) return s;
 
-        // 7. 停车 / 发车事件（低于 3 km/h 持续 60 秒记为停站）
+        // Keep inferred stops separate across unobserved periods.
+        long dwell="car".equals(mode) ? 30000L : 90000L;
         long stopBegin = -1;
         int stopIdx = -1;
         for (int i = 0; i < pts.size(); i++) {
             TrackPoint p = pts.get(i);
+            if(p.gap || p.interp) {
+                stopBegin=-1;stopIdx=-1;continue;
+            }
             boolean slow = p.kmh() < 3f;
             if (slow) {
                 if (stopBegin < 0) {
@@ -425,7 +473,7 @@ class TrackStats {
                 }
             } else if (stopBegin >= 0) {
                 long dur = p.ts - stopBegin;
-                if (dur >= 60000) {
+                if (dur >= dwell) {
                     StopEvent e = new StopEvent();
                     e.kind = StopEvent.KIND_STOP;
                     e.ts = stopBegin;
@@ -447,7 +495,7 @@ class TrackStats {
         }
         if (stopBegin >= 0) {
             long dur = pts.get(pts.size() - 1).ts - stopBegin;
-            if (dur >= 60000) {
+            if (dur >= dwell) {
                 StopEvent e = new StopEvent();
                 e.kind = StopEvent.KIND_STOP;
                 e.ts = stopBegin;
@@ -475,7 +523,7 @@ class TrackStats {
             }
             long gapMs = b.ts - dep.ts;
             double dm = Geo.distance(a.lat, a.lon, b.lat, b.lon);
-            if (gapMs <= 300000L && dm <= 350.0) {
+            if ("car".equals(mode) ? gapMs<=45000L && dm<=60 : gapMs<=300000L && dm<=350) {
                 if (i + 3 < s.events.size() && s.events.get(i + 3).kind == StopEvent.KIND_DEPART) {
                     dep.ts = s.events.get(i + 3).ts;
                     s.events.remove(i + 3);

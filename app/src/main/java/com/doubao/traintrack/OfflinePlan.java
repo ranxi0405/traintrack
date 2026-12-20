@@ -42,8 +42,10 @@ class OfflinePlan {
             x1 = Math.min(n - 1, x1);
             y1 = Math.min(n - 1, y1);
             for (int x = x0; x <= x1; x++) {
+                if(Thread.currentThread().isInterrupted()) return out;
                 for (int y = y0; y <= y1; y++) {
                     out.add(new int[]{z, x, y});
+                    if(out.size()>400000) return out;
                 }
             }
         }
@@ -95,11 +97,13 @@ class OfflinePlan {
 
             double buf2 = bufferMeters * bufferMeters;
             for (int x = x0; x <= x1; x++) {
+                if(Thread.currentThread().isInterrupted()) return out;
                 for (int y = y0; y <= y1; y++) {
                     double cLon = (x + 0.5) / n * 360.0 - 180.0;
                     double cLat = latOf((y + 0.5) / n);
                     if (nearPath(pts, cLat, cLon, lat0, mPerLat, mPerLon, bufferMeters)) {
                         out.add(new int[]{z, x, y});
+                    if(out.size()>400000) return out;
                     }
                 }
             }

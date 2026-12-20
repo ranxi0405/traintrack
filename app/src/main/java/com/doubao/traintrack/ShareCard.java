@@ -28,7 +28,7 @@ class ShareCard {
         TrackDb sdb = new TrackDb(ctx);
         List<StopRow> stops = new ArrayList<>();
         try {
-            stops = sdb.listStops(trip.id);
+            if(!st.flight) stops = sdb.listStops(trip.id);
         } catch (Throwable ignored) {
         }
         List<Segment> segs = new ArrayList<>();

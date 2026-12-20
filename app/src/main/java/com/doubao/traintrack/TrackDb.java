@@ -337,6 +337,7 @@ class TrackDb extends SQLiteOpenHelper {
      * 其余（尤其汽车）→ 中途停车。出行方式一改，这里立刻跟着变，不用重算轨迹。
      */
     java.util.List<StopMark> marks(long tripId, String mode) {
+        if("plane".equals(mode)) return new ArrayList<>();
         java.util.List<StopRow> rows = listStops(tripId);
         java.util.List<StopMark> out = new ArrayList<>();
         for (int i = 0; i < rows.size(); i++) {
@@ -389,7 +390,7 @@ class TrackDb extends SQLiteOpenHelper {
         return getWritableDatabase().insert("trips", null, v);
     }
 
-    void addPoints(long tripId, List<TrackPoint> pts) {
+    void addPoints(long tripId, List<TrackPoint> pts,double distance,float peak) {
         if (pts == null || pts.isEmpty()) {
             return;
         }
@@ -406,9 +407,11 @@ class TrackDb extends SQLiteOpenHelper {
                 v.put("speed", p.speed);
                 v.put("bearing", p.bearing);
                 v.put("acc", p.acc);
-                v.put("interp", p.interp ? 1 : 0);
-                db.insert("points", null, v);
+                v.put("interp", (p.interp ? 1 : 0) | (p.gap ? 2 : 0));
+                db.insertOrThrow("points", null, v);
             }
+            db.execSQL("UPDATE trips SET end_ts=MAX(end_ts,?), point_count=point_count+?,distance=?,max_speed=? WHERE _id=?",
+                    new Object[]{pts.get(pts.size()-1).ts,pts.size(),distance,peak,tripId});
             db.setTransactionSuccessful();
         } finally {
             db.endTransaction();
@@ -435,6 +438,11 @@ class TrackDb extends SQLiteOpenHelper {
     }
 
     void deleteTrip(long tripId) {
+        if(RecordService.running && tripId==RecordService.tripId) return;
+        android.content.SharedPreferences prefs=app.getSharedPreferences("tt",0);
+        android.content.SharedPreferences.Editor meta=prefs.edit().remove("origin."+tripId);
+        if(prefs.getLong("activeTrip",-1)==tripId) meta.remove("activeTrip");
+        meta.apply();
         SQLiteDatabase db = getWritableDatabase();
         db.delete("points", "trip_id=?", new String[]{String.valueOf(tripId)});
         try {
@@ -492,6 +500,16 @@ class TrackDb extends SQLiteOpenHelper {
         return t;
     }
 
+    TrackPoint lastFix(long tripId) {
+        try(Cursor c=getReadableDatabase().rawQuery(
+                "SELECT ts,lat,lon,alt,speed,bearing,acc FROM points WHERE trip_id=? AND interp<>1 ORDER BY ts DESC LIMIT 1",
+                new String[]{Long.toString(tripId)})) {
+            if(!c.moveToFirst()) return null;
+            return new TrackPoint(c.getLong(0),c.getDouble(1),c.getDouble(2),c.getDouble(3),
+                    c.getFloat(4),c.getFloat(5),c.getFloat(6),false);
+        }
+    }
+
     List<TrackPoint> getPoints(long tripId) {
         List<TrackPoint> out = new ArrayList<>();
         Cursor c = getReadableDatabase().rawQuery(
@@ -507,7 +525,8 @@ class TrackDb extends SQLiteOpenHelper {
                 p.speed = c.getFloat(4);
                 p.bearing = c.getFloat(5);
                 p.acc = c.getFloat(6);
-                p.interp = c.getInt(7) == 1;
+                p.interp = (c.getInt(7)&1)!=0;
+                p.gap = (c.getInt(7)&2)!=0;
                 out.add(p);
             }
         } finally {

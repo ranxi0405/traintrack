@@ -43,6 +43,7 @@ public class TT {
             p.bearing = (float) Double.parseDouble(c[5]);
             p.acc = (float) Double.parseDouble(c[6]);
             p.interp = "1".equals(c[7].trim());
+            p.gap = c.length > 8 && "1".equals(c[8].trim());
             pts.add(p);
         }
         r.close();

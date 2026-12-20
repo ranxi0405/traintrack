@@ -46,7 +46,8 @@ public class OfflineService extends Service {
 
     private Handler handler;
     private PowerManager.WakeLock wakeLock;
-    private volatile boolean cancelFlag;
+    private volatile boolean cancelFlag, destroyed;
+    private Thread planner;
     private final AtomicInteger doneI = new AtomicInteger();
     private final AtomicInteger failI = new AtomicInteger();
     private final java.util.concurrent.atomic.AtomicLong bytesI = new java.util.concurrent.atomic.AtomicLong();
@@ -78,6 +79,7 @@ public class OfflineService extends Service {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_CANCEL.equals(action)) {
             cancelFlag = true;
+            if(planner!=null) planner.interrupt();
             cancelled = true;
             return START_NOT_STICKY;
         }
@@ -93,6 +95,8 @@ public class OfflineService extends Service {
         if (running) {
             return;
         }
+        if(OfflineTiles.clearing) { stopSelf(); return; }
+        OfflineTiles.invalidate(this);
         cancelFlag = false;
         cancelled = false;
         finishedOk = false;
@@ -105,40 +109,10 @@ public class OfflineService extends Service {
         bytes = 0;
 
         mode = in.getIntExtra("mode", TileLoader.MODE_VECTOR);
-        int zmin = in.getIntExtra("zmin", 8);
-        int zmax = in.getIntExtra("zmax", 14);
-        label = in.getStringExtra("label");
-        if (label == null) {
-            label = "离线底图";
-        }
-        int kind = in.getIntExtra("kind", 0);
-
-        if (kind == 1) {
-            double[] pts = in.getDoubleArrayExtra("pts");
-            double buffer = in.getDoubleExtra("buffer", 15000);
-            plan = OfflinePlan.path(zmin, zmax, pts, buffer);
-        } else {
-            plan = OfflinePlan.rect(zmin, zmax,
-                    in.getDoubleExtra("lat1", 0), in.getDoubleExtra("lon1", 0),
-                    in.getDoubleExtra("lat2", 0), in.getDoubleExtra("lon2", 0));
-        }
-
-        if (plan.isEmpty()) {
-            error = "范围太小或轨迹点不足，没有需要下载的瓦片";
-            finish(false);
-            return;
-        }
-        if (plan.size() > 400000) {
-            error = String.format(Locale.CHINA, "范围太大（%d 张），请降低层级或缩小范围", plan.size());
-            plan.clear();
-            finish(false);
-            return;
-        }
-
-        total = plan.size();
-        running = true;
-        Log.i("TT", "offline start tiles=" + total + " mode=" + mode);
-
+        label=in.getStringExtra("label");
+        if(label==null) label="离线底图";
+        total=0;
+        running=true;
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "traintrack:offline");
         wakeLock.setReferenceCounted(false);
@@ -159,7 +133,23 @@ public class OfflineService extends Service {
             }
         }
         handler.post(ticker);
-        runPlan();
+        planner=new Thread(()->{
+            int min=in.getIntExtra("zmin",8), max=in.getIntExtra("zmax",14);
+            try {
+                plan=in.getIntExtra("kind",0)==1 ?
+                    OfflinePlan.path(min,max,in.getDoubleArrayExtra("pts"),in.getDoubleExtra("buffer",15000)) :
+                    OfflinePlan.rect(min,max,in.getDoubleExtra("lat1",0),in.getDoubleExtra("lon1",0),
+                            in.getDoubleExtra("lat2",0),in.getDoubleExtra("lon2",0));
+                total=plan.size();
+                if(!cancelFlag && total>0 && total<=400000){
+                    runPlan();
+                    return;
+                }
+                if(!cancelFlag) error=total==0 ? "范围内没有瓦片":"超过 40 万张，请缩小范围";
+            } catch(RuntimeException e){error="下载范围计算失败";}
+            handler.post(()->{if(!destroyed) finish(false);});
+        },"tile-plan");
+        planner.start();
     }
 
     private void runPlan() {
@@ -232,14 +222,10 @@ public class OfflineService extends Service {
                         Thread.sleep(300);
                     } catch (InterruptedException ignored) {
                     }
-                    if (cancelFlag) {
-                        break;
-                    }
                 }
                 done = doneI.get();
                 failed = failI.get();
                 bytes = bytesI.get();
-                running = false;
                 handler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -252,6 +238,8 @@ public class OfflineService extends Service {
     }
 
     private void finish(boolean ok) {
+        OfflineTiles.invalidate(this);
+        if(destroyed) return;
         finishedOk = ok && !cancelled;
         running = false;
         Log.i("TT", "offline end done=" + done + " failed=" + failed + " ok=" + finishedOk);
@@ -341,6 +329,9 @@ public class OfflineService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed=true;
+        cancelFlag=true;
+        if(planner!=null) planner.interrupt();
         if (handler != null) {
             handler.removeCallbacks(ticker);
         }

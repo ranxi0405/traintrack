@@ -37,6 +37,7 @@ public class HistoryActivity extends Activity {
             public void run() {
                 try {
                     fixOldStats();
+                    runOnUiThread(()->{ if(!isDestroyed()) reload(); });
                     fillPlaces(6);
                 } catch (Throwable ignored) {
                 }
@@ -96,13 +97,13 @@ public class HistoryActivity extends Activity {
     /** 1.9.6 之前写进 trips 表的里程是旧口径算坏的（整条轨迹被清空过），这里按现口径重算回写，只跑一次 */
     private void fixOldStats() {
         SharedPreferences sp = getSharedPreferences("tt", 0);
-        if (sp.getBoolean("statsFix.v199", false)) {
+        if (sp.getBoolean("statsFix."+TrackStats.REVISION, false)) {
             return;
         }
         List<Trip> trips = db.listTrips();
         boolean complete = true;
         for (Trip t : trips) {
-            if (t.endTs <= 0) {          // 还在录的行程不动它
+            if (t.endTs <= 0 || (RecordService.running && t.id==RecordService.tripId)) {          // 还在录的行程不动它
                 continue;
             }
             try {
@@ -111,14 +112,16 @@ public class HistoryActivity extends Activity {
                     continue;
                 }
                 TrackStats st = TrackStats.compute(ps, 5 * 60 * 1000L, db.getPlace(t.id).mode);
+                if(st.points.size()<2) continue;
+                int saved=st.flight ? 0:db.listStops(t.id).size();
                 db.updateTrip(t.id, t.endTs, st.distance, st.maxKmh / 3.6f, st.avgKmh / 3.6f,
-                        st.points.size(), st.movingMs, st.stopCount());
+                        st.points.size(), st.movingMs, saved>0 ? saved:st.stopCount());
             } catch (RuntimeException ex) {
                 complete = false;
                 android.util.Log.w("TT", "stats retry " + t.id, ex);
             }
         }
-        if (complete) sp.edit().putBoolean("statsFix.v199", true).apply();
+        if (complete) sp.edit().putBoolean("statsFix."+TrackStats.REVISION, true).apply();
     }
 
     /** 给还没有起终点地名的行程补上，只补最近几段，避免一次打太多网络请求 */
@@ -136,16 +139,15 @@ public class HistoryActivity extends Activity {
                 continue;
             }
             try {
+                if(RecordService.running && t.id==RecordService.tripId) continue;
                 List<TrackPoint> ps = db.getPoints(t.id);
-                if (ps.isEmpty()) {
-                    continue;
-                }
-                TrackPoint a = ps.get(0);
+                if(ps.isEmpty()) continue;
+                TrackPoint a=ps.get(0);
                 TrackPoint b = ps.get(ps.size() - 1);
                 String sa = GeoName.lookup(a.lat, a.lon);
                 String sb = GeoName.lookup(b.lat, b.lon);
                 if (sa.length() > 0 || sb.length() > 0) {
-                    db.setPlace(t.id, p == null ? null : p.mode, sa, sb);
+                    db.setPlace(t.id,null,sa,sb);
                 }
             } catch (Throwable ignored) {
             }
@@ -159,9 +161,21 @@ public class HistoryActivity extends Activity {
     }
 
     private void reload() {
+        final int request=++loadRequest;
+        new Thread(()->{
+            List<Trip> trips=db.listTrips();
+            Map<Long,Place> places=db.places();
+            runOnUiThread(()->{
+                if(request!=loadRequest || isFinishing() || isDestroyed()) return;
+                renderTrips(trips,places);
+            });
+        },"trip-list").start();
+    }
+
+    private int loadRequest;
+    private void renderTrips(List<Trip> trips,Map<Long,Place> places){
         list.removeAllViews();
-        List<Trip> trips = db.listTrips();
-        placeMap = db.places();
+        placeMap=places;
         empty.setVisibility(trips.isEmpty() ? View.VISIBLE : View.GONE);
         for (final Trip t : trips) {
             Place pl = placeMap.get(t.id);
@@ -242,6 +256,23 @@ public class HistoryActivity extends Activity {
     }
 
     /** 点「标方式」/「火车」/「汽车」/「飞机」：就地改，不用重录一段行程 */
+    private void changeMode(Trip t,String mode){
+        if(RecordService.running && t.id==RecordService.tripId) {
+            Toast.makeText(this,"请结束录制后再修改",Toast.LENGTH_SHORT).show();
+            return;
+        }
+        db.setPlace(t.id,mode,null,null);
+        new Thread(()->{
+            TrackStats st=TrackStats.compute(db.getPoints(t.id),0,mode);
+            if(st.points.size()>=2 && mode.equals(db.getPlace(t.id).mode)){
+                int saved=st.flight ? 0 : db.listStops(t.id).size();
+                db.updateTrip(t.id,t.endTs,st.distance,st.maxKmh/3.6f,st.avgKmh/3.6f,
+                    st.points.size(),st.movingMs,saved>0?saved:st.stopCount());
+            }
+            runOnUiThread(()->{if(!isDestroyed()) reload();});
+        },"trip-mode").start();
+    }
+
     private void pickMode(final Trip t) {
         Place pl = placeMap == null ? null : placeMap.get(t.id);
         String cur = pl == null ? "" : pl.mode;
@@ -252,7 +283,7 @@ public class HistoryActivity extends Activity {
                 .setSingleChoiceItems(labels, check, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int which) {
-                        db.setPlace(t.id, which == 0 ? "train" : (which == 1 ? "car" : (which == 2 ? "plane" : "")), null, null);
+                        changeMode(t,which==0 ? "train":which==1 ? "car":which==2 ? "plane":"");
                         d.dismiss();
                         reload();
                     }
@@ -262,6 +293,10 @@ public class HistoryActivity extends Activity {
     }
 
     private void showMenu(final Trip t) {
+        if(RecordService.running && RecordService.tripId==t.id) {
+            Toast.makeText(this,"请先结束录制",Toast.LENGTH_SHORT).show();
+            return;
+        }
         final String[] items = {"设为火车", "设为汽车", "设为飞机", "不标注出行方式", "重命名", "删除行程"};
         new AlertDialog.Builder(this)
                 .setTitle(t.name == null ? "行程" : t.name)
@@ -269,17 +304,13 @@ public class HistoryActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface d, int which) {
                         if (which == 0) {
-                            db.setPlace(t.id, "train", null, null);
-                            reload();
+                            changeMode(t,"train");
                         } else if (which == 1) {
-                            db.setPlace(t.id, "car", null, null);
-                            reload();
+                            changeMode(t,"car");
                         } else if (which == 2) {
-                            db.setPlace(t.id, "plane", null, null);
-                            reload();
+                            changeMode(t,"plane");
                         } else if (which == 3) {
-                            db.setPlace(t.id, "", null, null);
-                            reload();
+                            changeMode(t,"");
                         } else if (which == 4) {
                             askRename(t);
                         } else {

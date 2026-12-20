@@ -53,8 +53,8 @@ static double gapMeters;             // 断档期间"没记上"的路程合计�
 static int dupCount;                 // 重复投递被丢弃的定位数
 static int badAccCount;              // 精度太差被丢弃的定位数
 static int speedFixCount;            // 速度坏值被纠正的帧数
-static final float[] spRing = new float[4];
-static int spRingIdx;
+    private final TrackStats.PeakWindow peak = new TrackStats.PeakWindow();
+
 static double lastSpeedKmh;
     static int stopCount;
     static long stopStartTs;            // 0 = 正在跑；否则为本次停车开始的时刻
@@ -208,6 +208,8 @@ static double lastSpeedKmh;
                     stateText = "正在记录";
                 }
             }
+            if(storageError) stateText="存储失败，正在重试";
+            if(wakeLock!=null && !wakeLock.isHeld()) wakeLock.acquire(12*60*60*1000L);
             tickCount++;
             if (tickCount % 5 == 0) {
                 updateNotification();
@@ -233,14 +235,31 @@ static double lastSpeedKmh;
             return START_NOT_STICKY;
         }
         if (ACTION_START.equals(action)) {
+            if(running) return START_STICKY;
+            long resumeId=intent.getLongExtra("resumeId",-1);
+            if(resumeId>0 && resumeId==getSharedPreferences("tt",0).getLong("activeTrip",-1))
+                restoring=db.getTrip(resumeId);
             startRecording();
             return START_STICKY;
         }
-        // 被系统重启但没有动作：直接结束，避免无意义常驻
+        // Only a system sticky restart may resume an interrupted recording.
+        if(running) return START_STICKY;
+        if(intent==null) {
+            long id=getSharedPreferences("tt",0).getLong("activeTrip",-1);
+            Trip prior=id>0 ? db.getTrip(id):null;
+            if(prior!=null && prior.endTs<=System.currentTimeMillis() && System.currentTimeMillis()-prior.endTs<30*60*1000L) {
+                restoring=prior;
+                startRecording();
+                return running ? START_STICKY : START_NOT_STICKY;
+            }
+        }
         stopSelf();
         return START_NOT_STICKY;
     }
 
+    private Trip restoring;
+    private int priorCount;
+    static volatile boolean storageError;
     private void startRecording() {
         if (running) {
             return;
@@ -253,8 +272,9 @@ static double lastSpeedKmh;
         }
         try {
             // 表盘量程只是显示用，别让它决定"多快算假"：高铁/动车 300–350 km/h 必须照常记
-            capKmh = Math.max(400, (int) getSharedPreferences("tt", 0).getFloat("gaugeMax", 350f));
+            capKmh = 400;
             mode = getSharedPreferences("tt", 0).getString("mode", "train");
+            if(restoring!=null) mode=getSharedPreferences("tt",0).getString("activeMode",mode);
             stationLibOn = getSharedPreferences("tt", 0).getBoolean("stationLib", true);
             if ("plane".equals(mode)) {
                 capKmh = Math.max(1100, capKmh);   // 客机巡航 800–900 km/h，按车的 400 会把整段判成漂移
@@ -280,10 +300,21 @@ static double lastSpeedKmh;
         }
         startTs = System.currentTimeMillis();
         String name = "行程 " + new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(new Date(startTs));
-        tripId = db.createTrip(name);
+        tripId = restoring==null ? db.createTrip(name) : restoring.id;
+        if(tripId<=0) { stateText="无法保存行程";stopSelf();return; }
+        android.content.SharedPreferences.Editor meta=getSharedPreferences("tt",0).edit();
+        if(restoring==null) {
+            db.setPlace(tripId,mode,null,null);
+            String version="未知";
+            try {version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}
+            catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
+            meta.putString("origin."+tripId,version+","+mode);
+        }
+        meta.putLong("activeTrip",tripId).putString("activeMode",mode).apply();
         all.clear();
         pending.clear();
         lastAccepted = null;
+        priorCount=0;
         pointCount = 0;
         distM = 0;
         maxKmh = 0;
@@ -294,7 +325,7 @@ static double lastSpeedKmh;
         dupCount = 0;
         badAccCount = 0;
         speedFixCount = 0;
-        spRingIdx = 0;
+        peak.clear();
         lastSpeedKmh = 0;
         stopCount = 0;
         stopStartTs = 0;
@@ -314,6 +345,8 @@ static double lastSpeedKmh;
         lastStopName = "";
         stopAtStation = false;
         lastFixTs = 0;
+        lat=lon=0;
+        storageError=false;
         synchronized (LOCK) {
             recent.clear();
             smooth.clear();
@@ -325,6 +358,21 @@ static double lastSpeedKmh;
         vLon = 0;
         pinSet = false;
         pinTs = 0;
+        if(restoring!=null) {
+            startTs=restoring.startTs;
+            distM=restoring.distance;
+            maxKmh=restoring.maxSpeed*3.6f;
+            pointCount=priorCount=restoring.pointCount;
+            List<StopRow> previousStops=db.listStops(tripId);
+            stopCount=stopOn ? previousStops.size():0;
+            if(stopCount>0) {
+                StopRow last=previousStops.get(stopCount-1);
+                if(last.depTs<=0) db.closeStop(last.id,Math.max(last.arrTs,restoring.endTs));
+            }
+            lastAccepted=db.lastFix(tripId);
+            gapSegs=1;
+            restoring=null;
+        }
         running = true;
         stateText = "正在记录";
 
@@ -431,7 +479,7 @@ static double lastSpeedKmh;
                 distM = 0;
                 maxKmh = 0;
                 gapSegs = 0;
-                spRingIdx = 0;
+                peak.clear();
                 lastSpeedKmh = 0;
                 dupCount = 0;
                 badAccCount = 0;
@@ -562,7 +610,7 @@ static double lastSpeedKmh;
         synchronized (LOCK) {
             if (lastAccepted != null) {
                 long dt = p.ts - lastAccepted.ts;
-                if (dt <= 0) {
+                if (dt < 350L) {
                     android.util.Log.w("TT", "drop dt " + dt);
                     return;
                 }
@@ -578,10 +626,14 @@ static double lastSpeedKmh;
                     jumpCount = 0;          // 连续跳点：认为位置已经切换，重设起点不计距离
                     gapSegs++;
                     gapMeters += d;
+                    p.gap=true;
+                    smooth.clear();
+                    peak.clear();
                     lastAccepted = p;
                     all.add(p);
                     pending.add(p);
-                    pointCount = all.size();
+                    pointCount = priorCount+all.size();
+                    if(pending.size()>=3) flush();
                     speedKmh = 0f;
                     lat = p.lat;
                     lon = p.lon;
@@ -652,13 +704,16 @@ static double lastSpeedKmh;
                     p.speed = 0f;
                     all.add(p);
                     pending.add(p);
-                    pointCount = all.size();
+                    pointCount = priorCount+all.size();
                     // 连续三点都落在同一个新位置附近（精度还行）= 人真的到这儿了，只是中间没定位。
                     // 这时重置锚点接着记，但这一跨记为一段断档，不计距离、不刷最高速。
                     if (driftCount >= 3 && p.acc > 0 && p.acc < 60f) {
                         driftCount = 0;
                         gapSegs++;
                         gapMeters += Geo.distance(lastAccepted.lat, lastAccepted.lon, p.lat, p.lon);
+                        p.gap=true;
+                        smooth.clear();
+                        peak.clear();
                         lastAccepted = p;
                         speedKmh = 0f;
                         lat = p.lat;
@@ -677,10 +732,13 @@ static double lastSpeedKmh;
                             recent.remove(0);
                         }
                     }
+                    if(pending.size()>=3) flush();
                     return;
                 }
                 driftCount = 0;
                 if (dt > 5000L) {
+                    peak.clear();
+                    smInit=false;
                     gapSegs++;
                     gapMeters += d;
                     // 断档十几分钟、回来还在原地：这段时间肯定停着，只是没点。
@@ -694,7 +752,7 @@ static double lastSpeedKmh;
             lastAccepted = p;
             all.add(p);
             pending.add(p);
-            pointCount = all.size();
+            pointCount = priorCount+all.size();
             acc = p.acc;
             lastFixTs = System.currentTimeMillis();
             // ---- 平滑轨迹（alpha-beta 滤波）：预测上一位置+速度，再用新点小步修正 ----
@@ -755,10 +813,11 @@ static double lastSpeedKmh;
                 double sd = Geo.distance(last.lat, last.lon, smLat, smLon);
                 // 这一帧理论上最多能走多远，超出就是还没滤干净的跳点，不计里程
                 double allowSd = Math.max(30.0, Math.max(speedKmh, p.kmh()) / 3.6 * dtS * 2.0 + 25.0);
-                if (sd > 0.5 && sd < allowSd) {
+                if (dtS<=180 && sd > 0.5 && sd < allowSd) {
                     distM += sd;
                 }
             }
+            smooth.clear();
             smooth.add(sp);
             recent.add(p);
             while (recent.size() > 400) {
@@ -771,16 +830,7 @@ static double lastSpeedKmh;
                         recent.get(recent.size() - 2).kmh(), sm);
             }
             speedKmh = sm;
-            // 最高速要"撑得住 4 秒"才算：取最近四帧里最小的那个当候选，
-            // 单帧 194 那种毛刺、三帧的 160 漂移都进不了统计
-            spRing[spRingIdx & 3] = sm;
-            spRingIdx++;
-            if (spRingIdx >= 4) {
-                float mn = Math.min(Math.min(spRing[0], spRing[1]), Math.min(spRing[2], spRing[3]));
-                if (mn > maxKmh) {
-                    maxKmh = mn;
-                }
-            }
+            maxKmh=Math.max(maxKmh,Math.min("plane".equals(mode)?1150f:350f,peak.add(p.ts,sm)));
             // 停站判定按"位移窗口"来，不靠瞬时速度：
             // 90 秒内一直待在原地 80 米以内 = 停站（GPS 静止时速度会乱报，用位移最老实）；
             // 一旦走出 80 米就算发车。普速车 80 km/h 一秒 22 米，四秒就出圈，绝不会误判成停车。
@@ -953,8 +1003,8 @@ static double lastSpeedKmh;
             }
         }
 
-        // 攒 8 个点就落一次库：原来要等 20 个（1 Hz 时 20 秒），进程被系统杀掉时这 20 秒就没了
-        if (pending.size() >= 8) {
+        // Save the first fix immediately and checkpoint subsequent batches.
+        if (pointCount==1 || pending.size() >= 3) {
             flush();
         }
     }
@@ -1063,19 +1113,25 @@ static double lastSpeedKmh;
     }
 
     private void flush() {
-        ArrayList<TrackPoint> copy;
         synchronized (LOCK) {
             if (pending.isEmpty()) {
                 return;
             }
-            copy = new ArrayList<>(pending);
-            pending.clear();
+            try {
+                db.addPoints(tripId,pending,distM,maxKmh/3.6f);
+                storageError=false;
+                pending.clear();
+            } catch(android.database.sqlite.SQLiteException e) {
+                storageError=true;
+                stateText="存储失败，正在重试";
+                android.util.Log.e("TT","checkpoint failed",e);
+            }
         }
-        db.addPoints(tripId, copy);
     }
 
     private void stopRecording() {
         if (running) {
+            getSharedPreferences("tt",0).edit().remove("activeTrip").apply();
             running = false;
             handler.removeCallbacks(ticker);
             try {
@@ -1102,6 +1158,10 @@ static double lastSpeedKmh;
             List<TrackPoint> snapshot;
             synchronized (LOCK) {
                 snapshot = new ArrayList<>(all);
+            }
+            if (priorCount>0) {
+                snapshot=db.getPoints(tripId);
+                if(storageError) snapshot.addAll(pending);
             }
             TrackStats st = TrackStats.compute(snapshot, 5 * 60 * 1000L, mode);
             long endTs = snapshot.isEmpty() ? System.currentTimeMillis()
@@ -1159,9 +1219,12 @@ static double lastSpeedKmh;
             if (curMark != null && curMark.ongoing()) {
                 curMark.depTs = endTs;
             }
-            if (tripId > 0) {
+            if(storageError) {
+                android.widget.Toast.makeText(this,"存储空间不足或写入失败，末尾部分定位未保存",android.widget.Toast.LENGTH_LONG).show();
+            }
+            if (tripId > 0 && !storageError) {
                 db.updateTrip(tripId, endTs, st.distance, st.maxKmh / 3.6f, st.avgKmh / 3.6f,
-                        st.points.size(), st.movingMs, st.stopCount());
+                        st.points.size(), st.movingMs, stopOn ? (stopCount>0 ? stopCount:st.stopCount()) : 0);
                 // 起终点地名放到后台查，别卡住"结束"这一步；查不到就留空，列表里不显示箭头
                 final long tid = tripId;
                 final String md = mode;
@@ -1196,7 +1259,7 @@ static double lastSpeedKmh;
                                 if (b == null || b.length() == 0) {
                                     b = GeoName.lookup(eLat, eLon);
                                 }
-                                db.setPlace(tid, md, a, b);
+                                db.setPlace(tid, null, a, b);
                             } catch (Throwable ignored) {
                             }
                         }

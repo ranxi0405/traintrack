@@ -15,7 +15,7 @@ $CLS      = Join-Path $OUT 'classes'
 $DEX      = Join-Path $OUT 'dex'
 $DIST     = Join-Path $ROOT 'dist'
 $KS       = Join-Path $ROOT 'keystore\traintrack.jks'
-$APKNAME  = 'TrainTrack-1.11.6.apk'
+$APKNAME  = 'TrainTrack-1.11.7.apk'
 
 $env:JAVA_HOME = $JDK
 $env:PATH = (Join-Path $JDK 'bin') + ';' + $env:PATH
@@ -35,8 +35,8 @@ Write-Host '== aapt2 link =='
     --java $GEN `
     --min-sdk-version 26 `
     --target-sdk-version 34 `
-    --version-code 111600 `
-    --version-name '1.11.6' `
+    --version-code 111700 `
+    --version-name '1.11.7' `
     -A (Join-Path $SRC 'assets') `
     (Join-Path $OUT 'res.zip')
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link 失败' }
@@ -46,8 +46,8 @@ $javaFiles = @(Get-ChildItem (Join-Path $SRC 'java') -Recurse -Filter *.java | F
 $rFiles = @(Get-ChildItem $GEN -Recurse -Filter R.java | ForEach-Object { $_.FullName })
 if ($rFiles.Count -eq 0) { throw '未生成 R.java' }
 $all = $javaFiles + $rFiles
-& (Join-Path $JDK 'bin\javac.exe') -encoding UTF-8 -source 8 -target 8 -nowarn -Xlint:-options `
-    -bootclasspath $PLATFORM -cp $PLATFORM -d $CLS $all
+& (Join-Path $JDK 'bin\javac.exe') -encoding UTF-8 --release 8 -nowarn -Xlint:-options `
+    -cp $PLATFORM -d $CLS $all
 if ($LASTEXITCODE -ne 0) { throw 'javac 编译失败' }
 
 Write-Host '== d8 =='

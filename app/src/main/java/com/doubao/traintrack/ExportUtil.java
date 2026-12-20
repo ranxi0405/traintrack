@@ -80,6 +80,10 @@ class ExportUtil {
         } catch (Throwable ignored) {
         }
         sb.append("# 列车轨迹 ").append(ver).append('\n');
+        String origin=ctx.getSharedPreferences("tt",0).getString("origin."+trip.id,"未知,未知");
+        sb.append("# 录制版本与原始方式,").append(origin).append('\n');
+        sb.append("# 导出版本,").append(ver).append('\n');
+        sb.append("# 应用统计算法版本,").append(TrackStats.REVISION).append('\n');
         sb.append("# 行程,").append(trip.name == null ? "" : trip.name).append('\n');
         if (raw) {
             sb.append("# 口径,库里原样存的点（未清洗未补点）\n");
@@ -105,7 +109,7 @@ class ExportUtil {
                 sb.append('\n');
             }
         }
-        sb.append("时间,纬度,经度,海拔(米),速度(km/h),方位角,精度(米),补点\n");
+        sb.append("时间,纬度,经度,海拔(米),速度(km/h),方位角,精度(米),补点,断档\n");
         for (TrackPoint p : pts) {
             sb.append(f.format(new Date(p.ts))).append(',')
                     .append(fmt(p.lat)).append(',')
@@ -114,7 +118,7 @@ class ExportUtil {
                     .append(fmt(p.kmh())).append(',')
                     .append(fmt(p.bearing)).append(',')
                     .append(fmt(p.acc)).append(',')
-                    .append(p.interp ? "1" : "0").append('\n');
+                    .append(p.interp ? "1" : "0").append(',').append(p.gap ? "1":"0").append('\n');
         }
         String name = "traintrack_" + fileStamp(trip.startTs) + ".csv";
         return writeText(ctx, name, "text/csv", "\ufeff" + sb, Environment.DIRECTORY_DOWNLOADS);
