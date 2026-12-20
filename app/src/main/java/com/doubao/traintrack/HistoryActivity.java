@@ -100,6 +100,7 @@ public class HistoryActivity extends Activity {
             return;
         }
         List<Trip> trips = db.listTrips();
+        boolean complete = true;
         for (Trip t : trips) {
             if (t.endTs <= 0) {          // 还在录的行程不动它
                 continue;
@@ -109,13 +110,15 @@ public class HistoryActivity extends Activity {
                 if (ps.isEmpty()) {
                     continue;
                 }
-                TrackStats st = TrackStats.compute(ps, 5 * 60 * 1000L);
+                TrackStats st = TrackStats.compute(ps, 5 * 60 * 1000L, db.getPlace(t.id).mode);
                 db.updateTrip(t.id, t.endTs, st.distance, st.maxKmh / 3.6f, st.avgKmh / 3.6f,
                         st.points.size(), st.movingMs, st.stopCount());
-            } catch (Throwable ignored) {
+            } catch (RuntimeException ex) {
+                complete = false;
+                android.util.Log.w("TT", "stats retry " + t.id, ex);
             }
         }
-        sp.edit().putBoolean("statsFix.v199", true).apply();
+        if (complete) sp.edit().putBoolean("statsFix.v199", true).apply();
     }
 
     /** 给还没有起终点地名的行程补上，只补最近几段，避免一次打太多网络请求 */
@@ -173,8 +176,8 @@ public class HistoryActivity extends Activity {
             head.addView(Ui.tv(this, t.name == null ? "行程" : t.name, 16f, Ui.TEXT, true),
                     Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             // 出行方式：认得的直接显示，没记过的给一个「标方式」的入口，点一下就改
-            final boolean known = pl != null && ("car".equals(pl.mode) || "train".equals(pl.mode));
-            String tag = known ? ("car".equals(pl.mode) ? "汽车" : "火车") : "标方式";
+            final boolean known = pl != null && ("car".equals(pl.mode) || "train".equals(pl.mode) || "plane".equals(pl.mode));
+            String tag = known ? ("car".equals(pl.mode) ? "汽车" : ("plane".equals(pl.mode) ? "飞机" : "火车")) : "标方式";
             TextView chip = Ui.tv(this, tag, 10f, known ? Ui.ACCENT : Ui.SUB, false);
             chip.setPadding(dp(8), dp(3), dp(8), dp(3));
             chip.setBackground(Ui.roundStroke(0xFF152238, dp(9), known ? 0xFF2A6B7A : 0xFF2A3B56, dp(1)));
@@ -238,18 +241,18 @@ public class HistoryActivity extends Activity {
         return c;
     }
 
-    /** 点「标方式」/「火车」/「汽车」：就地改，不用重录一段行程 */
+    /** 点「标方式」/「火车」/「汽车」/「飞机」：就地改，不用重录一段行程 */
     private void pickMode(final Trip t) {
         Place pl = placeMap == null ? null : placeMap.get(t.id);
         String cur = pl == null ? "" : pl.mode;
-        final String[] labels = {"火车", "汽车", "不标注"};
-        int check = "train".equals(cur) ? 0 : ("car".equals(cur) ? 1 : 2);
+        final String[] labels = {"火车", "汽车", "飞机", "不标注"};
+        int check = "train".equals(cur) ? 0 : ("car".equals(cur) ? 1 : ("plane".equals(cur) ? 2 : 3));
         new AlertDialog.Builder(this)
                 .setTitle("这段行程是")
                 .setSingleChoiceItems(labels, check, new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int which) {
-                        db.setPlace(t.id, which == 0 ? "train" : (which == 1 ? "car" : ""), null, null);
+                        db.setPlace(t.id, which == 0 ? "train" : (which == 1 ? "car" : (which == 2 ? "plane" : "")), null, null);
                         d.dismiss();
                         reload();
                     }
@@ -259,7 +262,7 @@ public class HistoryActivity extends Activity {
     }
 
     private void showMenu(final Trip t) {
-        final String[] items = {"设为火车", "设为汽车", "不标注出行方式", "重命名", "删除行程"};
+        final String[] items = {"设为火车", "设为汽车", "设为飞机", "不标注出行方式", "重命名", "删除行程"};
         new AlertDialog.Builder(this)
                 .setTitle(t.name == null ? "行程" : t.name)
                 .setItems(items, new DialogInterface.OnClickListener() {
@@ -272,9 +275,12 @@ public class HistoryActivity extends Activity {
                             db.setPlace(t.id, "car", null, null);
                             reload();
                         } else if (which == 2) {
-                            db.setPlace(t.id, "", null, null);
+                            db.setPlace(t.id, "plane", null, null);
                             reload();
                         } else if (which == 3) {
+                            db.setPlace(t.id, "", null, null);
+                            reload();
+                        } else if (which == 4) {
                             askRename(t);
                         } else {
                             confirmDelete(t);

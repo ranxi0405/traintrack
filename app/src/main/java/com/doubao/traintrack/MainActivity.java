@@ -1230,30 +1230,33 @@ public class MainActivity extends Activity {
         scroll.addView(p);
 
         p.addView(sectionTitle("出行方式"));
-        p.addView(segmented(new String[]{"火车 / 高铁", "自己开车"}, "car".equals(sp.getString("mode", "train")) ? 1 : 0, new OnSelect() {
+        String md0 = sp.getString("mode", "train");
+        int mdi = "car".equals(md0) ? 1 : ("plane".equals(md0) ? 2 : 0);
+        p.addView(segmented(new String[]{"火车 / 高铁", "自己开车", "坐飞机"}, mdi, new OnSelect() {
             @Override
             public void onSelect(int index) {
-                sp.edit().putString("mode", index == 0 ? "train" : "car").apply();
+                sp.edit().putString("mode", index == 0 ? "train" : (index == 1 ? "car" : "plane")).apply();
             }
         }));
-        android.widget.TextView modeTip = Ui.tv(this, "开车就把停站窗口收紧：汽车 30 秒不动、走出 60 米算一站，红绿灯也能记成一次停；火车仍是 90 秒 / 80 米。历史行程里会标出这段是火车还是汽车。", 12f, Ui.SUB, false);
+        android.widget.TextView modeTip = Ui.tv(this, "开车把停站窗口收紧：30 秒不动、走出 60 米算一站，红绿灯也能记成一次停；火车仍是 90 秒 / 80 米。"
+                + "坐飞机不判停站（滑行、空中等待不该算「停」），判假上限放到 1100，最高速不再被压到 350。", 12f, Ui.SUB, false);
         modeTip.setPadding(dp(4), dp(8), dp(4), 0);
         p.addView(modeTip);
 
         p.addView(sectionTitle("车型（决定表盘量程）"));
-        String[] profiles = {"普速 160", "动车 250", "高铁 350"};
-        int current = gaugeMax >= 350f ? 2 : (gaugeMax >= 250f ? 1 : 0);
+        String[] profiles = {"普速 160", "动车 250", "高铁 350", "飞机 1000"};
+        int current = gaugeBaseMax >= 1000f ? 3 : (gaugeBaseMax >= 350f ? 2 : (gaugeBaseMax >= 250f ? 1 : 0));
         p.addView(segmented(profiles, current, new OnSelect() {
             @Override
             public void onSelect(int index) {
-                float m = index == 0 ? 160f : (index == 1 ? 250f : 350f);
+                float m = index == 0 ? 160f : (index == 1 ? 250f : (index == 2 ? 350f : 1000f));
                 gaugeBaseMax = m;
                 gaugeMax = m;
                 sp.edit().putFloat("gaugeMax", m).apply();
                 gauge.setMax(m);
             }
         }));
-        android.widget.TextView capTip = Ui.tv(this, "选「普速 160」只决定表盘画到哪，不影响记录：遇到更快的车，表盘会自己往上放大一圈（160→250→350→420），指针不会一直顶死，速度、里程、最高速照常记。", 12f, Ui.SUB, false);
+        android.widget.TextView capTip = Ui.tv(this, "量程只决定表盘画到哪，不影响记录：遇到更快的车，表盘会自己往上放大一圈（160→250→350→420→520→800→1000），指针不会一直顶死，速度、里程、最高速照常记。坐飞机选「飞机 1000」，巡航 850 上下就落在表盘中间。", 12f, Ui.SUB, false);
         capTip.setPadding(dp(4), dp(8), dp(4), 0);
         p.addView(capTip);
 
@@ -1771,8 +1774,8 @@ public class MainActivity extends Activity {
         if (rec) {
             float need = kmh * 1.06f;
             if (need > gaugeMax) {
-                float nm = 520f;
-                for (float l : new float[]{160f, 250f, 350f, 420f, 520f}) {
+                float nm = 1000f;
+                for (float l : new float[]{160f, 250f, 350f, 420f, 520f, 800f, 1000f}) {
                     if (l >= need) {
                         nm = l;
                         break;
@@ -1781,9 +1784,13 @@ public class MainActivity extends Activity {
                 gaugeMax = nm;
                 gauge.setMax(nm);
             }
-        } else if (gaugeMax != gaugeBaseMax) {
-            gaugeMax = gaugeBaseMax;
-            gauge.setMax(gaugeBaseMax);
+        } else {
+            // 坐飞机没改量程时，也按 1000 的表盘画：350 盘面下巡航 850 会把指针顶死
+            float effBase = "plane".equals(sp.getString("mode", "train")) ? 1000f : gaugeBaseMax;
+            if (gaugeMax != effBase) {
+                gaugeMax = effBase;
+                gauge.setMax(effBase);
+            }
         }
         gauge.setValue(kmh);
         // 低速留一位小数：原来 %.0f 会把 4 km/h 以下的真实速度抹成 0，看着像"车没动"
@@ -1917,7 +1924,7 @@ public class MainActivity extends Activity {
                     if (!trips.isEmpty()) {
                         long tid = trips.get(0).id;
                         List<TrackPoint> p = db.getPoints(tid);
-                        map.setPoints(TrackStats.compute(p, 0).points);
+                        map.setPoints(TrackStats.compute(p, 0, db.getPlace(tid).mode).points);
                         map.setStops(db.marks(tid, db.getPlace(tid).mode));
                         map.fitBounds();
                     } else {

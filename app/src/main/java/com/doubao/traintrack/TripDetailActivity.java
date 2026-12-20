@@ -51,10 +51,11 @@ public class TripDetailActivity extends Activity {
             return;
         }
         List<TrackPoint> pts = db.getPoints(trip.id);
-        stats = TrackStats.compute(pts, 5 * 60 * 1000L);
+        // 飞机行程的速度口径和车不一样（巡航 850、单帧 250 米），必须按出行方式算，否则最高速会被压成 350
+        stats = TrackStats.compute(pts, 5 * 60 * 1000L, db.getPlace(trip.id).mode);
         // 停站以录制时落库的记录为准（带准确的停车/发车时刻）
-        storedStops = db.listStops(trip.id);
-        if (storedStops.isEmpty()) {
+        storedStops = stats.flight ? new java.util.ArrayList<StopRow>() : db.listStops(trip.id);
+        if (!stats.flight && storedStops.isEmpty()) {
             // 老行程录制时还没这张表：把轨迹里认出来的停站补落库，之后就都有记录了
             for (StopEvent e : stats.events) {
                 if (e.kind != StopEvent.KIND_STOP) {
@@ -71,8 +72,8 @@ public class TripDetailActivity extends Activity {
             storedStops = db.listStops(trip.id);
         }
         // 打开详情时按最新清洗规则回写统计，保证列表与详情一致
-        if (!stats.points.isEmpty()) {
-            db.updateTrip(trip.id, stats.points.get(stats.points.size() - 1).ts, stats.distance,
+        if (trip.endTs > 0 && stats.points.size() >= 2) {
+            db.updateTrip(trip.id, trip.endTs, stats.distance,
                     stats.maxKmh / 3.6f, stats.avgKmh / 3.6f, stats.points.size(),
                     stats.movingMs, storedStops.isEmpty() ? stats.stopCount() : storedStops.size());
             trip = db.getTrip(trip.id);
@@ -187,7 +188,7 @@ public class TripDetailActivity extends Activity {
         r3.setOrientation(LinearLayout.HORIZONTAL);
         r3.setPadding(0, dp(14), 0, 0);
         r3.addView(statCell("行驶时间", Ui.duration(stats.movingMs), true));
-        r3.addView(statCell("停站次数", String.valueOf(storedStops.isEmpty() ? stats.stopCount() : storedStops.size()), true));
+        if (!stats.flight) r3.addView(statCell("停站次数", String.valueOf(storedStops.isEmpty() ? stats.stopCount() : storedStops.size()), true));
         card.addView(r3);
         TextView extra = Ui.tv(this, String.format(Locale.CHINA, "轨迹点 %d · 隧道补点 %d · 丢星段 %d",
                 stats.points.size(), stats.interpCount, stats.gapCount), 11f, Ui.SUB, false);
@@ -326,21 +327,23 @@ public class TripDetailActivity extends Activity {
         if ("car".equals(pl.mode)) {
             return "出行方式：汽车  ·  点此修改";
         }
+        if ("plane".equals(pl.mode)) {
+            return "出行方式：飞机  ·  点此修改";
+        }
         return "出行方式：未标注  ·  点此选择";
     }
 
     private void pickMode(final TextView line) {
-        final String[] labels = {"火车", "汽车", "不标注"};
+        final String[] labels = {"火车", "汽车", "飞机", "不标注"};
         new android.app.AlertDialog.Builder(this)
                 .setTitle("出行方式")
                 .setItems(labels, new android.content.DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(android.content.DialogInterface d, int which) {
-                        db.setPlace(trip.id, which == 0 ? "train" : (which == 1 ? "car" : ""), null, null);
-                        line.setText(modeText());
-                        // 出行方式一改，停站的车站/中途停车判定和地图标点立刻跟着变
-                        renderStops();
-                        refreshMarks();
+                        db.setPlace(trip.id,
+                                which == 0 ? "train" : (which == 1 ? "car" : (which == 2 ? "plane" : "")), null, null);
+                        // 速度口径跟着出行方式走（飞机的最高速不压到 350），整页按新方式重算重画
+                        recreate();
                     }
                 }).show();
     }

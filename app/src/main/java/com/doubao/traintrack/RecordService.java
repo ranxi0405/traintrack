@@ -133,8 +133,10 @@ static double lastSpeedKmh;
     private boolean smInit;
     private int capKmh = 350;
     private int tickCount;
-    /** 出行方式：train / car。汽车红绿灯多、停得短，停站判定的窗口要短一些 */
+    /** 出行方式：train / car / plane。汽车红绿灯多、停得短，停站判定的窗口要短一些；飞机不判停站 */
     private String mode = "train";
+    /** 飞机档：巡航 800–900 km/h，判假上限要抬到 1100；停站判定整套关掉 */
+    private boolean stopOn = true;
     private boolean stationLibOn = true;
     private long stopWinMs = 90000L;
     private double stopOutM = 80.0;
@@ -254,13 +256,24 @@ static double lastSpeedKmh;
             capKmh = Math.max(400, (int) getSharedPreferences("tt", 0).getFloat("gaugeMax", 350f));
             mode = getSharedPreferences("tt", 0).getString("mode", "train");
             stationLibOn = getSharedPreferences("tt", 0).getBoolean("stationLib", true);
+            if ("plane".equals(mode)) {
+                capKmh = Math.max(1100, capKmh);   // 客机巡航 800–900 km/h，按车的 400 会把整段判成漂移
+            }
         } catch (Throwable ignored) {
         }
         if ("car".equals(mode)) {
+            stopOn = true;
             stopWinMs = 30000L;      // 汽车：红灯普遍 20–60 秒，30 秒不动就记一次停
             stopOutM = 60.0;
             stopOutVM = 20.0;
+        } else if ("plane".equals(mode)) {
+            // 飞机：巡航、滑行、空中等待都不该被记成"停站"，停站判定整套关掉（窗口设成永不触发）
+            stopOn = false;
+            stopWinMs = Long.MAX_VALUE / 4;
+            stopOutM = 60.0;
+            stopOutVM = 20.0;
         } else {
+            stopOn = true;
             stopWinMs = 90000L;
             stopOutM = 80.0;
             stopOutVM = 25.0;
@@ -554,7 +567,9 @@ static double lastSpeedKmh;
                     return;
                 }
                 double d = Geo.distance(lastAccepted.lat, lastAccepted.lon, p.lat, p.lon);
-                if (d / (dt / 1000.0) > 139.0) {
+                // 位移速度超过物理可能就算跳点：火车、汽车 500 km/h 已经离谱；飞机巡航 250 米/秒必须放行
+                double jumpLimit = "plane".equals(mode) ? 330.0 : 139.0;
+                if (d / (dt / 1000.0) > jumpLimit) {
                     jumpCount++;
                     if (jumpCount < 3) {
                         android.util.Log.w("TT", "drop jump d=" + (int) d);
@@ -598,8 +613,10 @@ static double lastSpeedKmh;
                 }
                 // 限幅按"每秒"算，不按"每帧"算：进隧道断 40 秒再出来，速度该一次跳到 300 就不该被判假。
                 // 15 km/h 每秒 ≈ 4.2 m/s²，比任何车都猛，高铁 0.6 m/s² 完全在框内。
+                // 飞机档不套这条：巡航 850 是从 0 爬过来的话要爬一分钟，中途还会被当成"凭空高速"丢掉。
+                boolean planeMode = "plane".equals(mode);
                 double dvMax = Math.max(25.0, 15.0 * dtS0);
-                if (lastSpeedKmh > 1.0 && Math.abs(gpsKmh - lastSpeedKmh) > dvMax) {
+                if (!planeMode && lastSpeedKmh > 1.0 && Math.abs(gpsKmh - lastSpeedKmh) > dvMax) {
                     speedFixCount++;
                     // 每帧最多改 15 km/h 每秒的量：5 Hz 采样时就是 3 km/h 一格。
                     // 原来固定 20 一格，在 0.2 秒一帧的缓冲点里等于每秒允许 100 km/h 的跳变，
@@ -617,9 +634,14 @@ static double lastSpeedKmh;
                 // 断档恢复时上次的速度可能已经被清成 0，只看它会把 300 km/h 当成瞬移。
                 double ref = Math.max(Math.max(speedKmh, gpsKmh), 20.0);
                 // 这一帧最多可能走多远：3 倍精度误差，或者参考车速的两倍半再加 30 米
-                double allowed = Math.max(3.0 * accuracy, ref / 3.6 * dtS0 * 2.5 + 30.0);
+                // 飞机按 900 打底（一秒 250 米），否则起飞后的头几帧会被当成瞬移，整段只剩虚线
+                double allowed = planeMode
+                        ? TrackStats.flightAllowance(accuracy, ref, dtS0)
+                        : Math.max(3.0 * accuracy, ref / 3.6 * dtS0 * 2.5 + 30.0);
                 boolean overCap = rawKmh > capKmh * 1.05 && rawKmh > ref * 1.6;
-                boolean absurd = rawKmh > 250.0 && ref < 150.0;
+                boolean absurd = planeMode
+                        ? (rawKmh > 1150.0 && ref < 400.0)      // 飞机：低于 400 参考速度却冒出 1150 以上才算凭空
+                        : (rawKmh > 250.0 && ref < 150.0);
                 boolean teleport = d > allowed && rawKmh > ref * 2.0;
                 if (overCap || absurd || teleport) {
                     driftCount++;
@@ -663,7 +685,7 @@ static double lastSpeedKmh;
                     gapMeters += d;
                     // 断档十几分钟、回来还在原地：这段时间肯定停着，只是没点。
                     // 补一条停站，否则回看时这一段是空白，用户以为车一直在开（这趟 02:49–03:03 就是这样）。
-                    if (dt >= 180000L && stopStartTs == 0
+                    if (stopOn && dt >= 180000L && stopStartTs == 0
                             && Geo.distance(lastAccepted.lat, lastAccepted.lon, p.lat, p.lon) < 400.0) {
                         stopDuringGap(lastAccepted.ts, p);
                     }
@@ -1081,7 +1103,7 @@ static double lastSpeedKmh;
             synchronized (LOCK) {
                 snapshot = new ArrayList<>(all);
             }
-            TrackStats st = TrackStats.compute(snapshot, 5 * 60 * 1000L);
+            TrackStats st = TrackStats.compute(snapshot, 5 * 60 * 1000L, mode);
             long endTs = snapshot.isEmpty() ? System.currentTimeMillis()
                     : snapshot.get(snapshot.size() - 1).ts;
             // 终点站几乎永远记不上：车到站停稳、人马上点结束，静止时长够不到 90 秒的判定窗口，
@@ -1122,7 +1144,7 @@ static double lastSpeedKmh;
                 double tailKmh = tailDt > 0 ? tailM / (tailDt / 1000.0) * 3.6 : 999;
                 android.util.Log.d("TT", "terminal check static=" + (last.ts - arrTs)
                         + " tail=" + (int) tailKmh + " n=" + chrono.size());
-                if (last.ts - arrTs >= 8000L && tailKmh < 6.0) {
+                if (stopOn && last.ts - arrTs >= 8000L && tailKmh < 6.0) {
                     terminalStop(arrTs, last);
                 }
             }
@@ -1162,10 +1184,12 @@ static double lastSpeedKmh;
                         @Override
                         public void run() {
                             try {
-                                // 先认离线车站库（火车 1 公里内就是"阜阳站""武昌站"），
-                                // 认不出再去查地名——没网也能把起终点写清楚
-                                String a = StationLib.nearest(RecordService.this, sLat, sLon, 1000.0);
-                                String b = StationLib.nearest(RecordService.this, eLat, eLon, 1000.0);
+                                // 火车先认离线车站库（1 公里内就是"阜阳站""武昌站"），认不出再查地名；
+                                // 汽车、飞机不认火车站——那会把机场认成 XX 站，直接按位置查地名
+                                String a = "train".equals(md)
+                                        ? StationLib.nearest(RecordService.this, sLat, sLon, 1000.0) : null;
+                                String b = "train".equals(md)
+                                        ? StationLib.nearest(RecordService.this, eLat, eLon, 1000.0) : null;
                                 if (a == null || a.length() == 0) {
                                     a = GeoName.lookup(sLat, sLon);
                                 }

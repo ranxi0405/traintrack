@@ -1,32 +1,26 @@
-# 列车轨迹 App 构建脚本（不依赖 Gradle）
+﻿# 列车轨迹 App 构建脚本（不依赖 Gradle）
 # 用法：powershell -ExecutionPolicy Bypass -File build.ps1
 
 $ErrorActionPreference = 'Stop'
 
-$JDK      = 'I:\dev\android\jdk17'
-$SDK      = 'I:\dev\android\sdk'
+$JDK      = $env:JAVA_HOME
+$SDK      = $env:ANDROID_HOME
 $BT       = Join-Path $SDK 'build-tools\34.0.0'
 $PLATFORM = Join-Path $SDK 'platforms\android-34\android.jar'
-$ROOT     = 'I:\dev\traintrack'
+$ROOT     = $PSScriptRoot
 $SRC      = Join-Path $ROOT 'app\src\main'
-$OUT      = if ($env:TT_OUT) { $env:TT_OUT } else { Join-Path $ROOT 'build' }
+$OUT = Join-Path $ROOT ('build\' + [guid]::NewGuid().ToString())
 $GEN      = Join-Path $OUT 'gen'
 $CLS      = Join-Path $OUT 'classes'
 $DEX      = Join-Path $OUT 'dex'
 $DIST     = Join-Path $ROOT 'dist'
 $KS       = Join-Path $ROOT 'keystore\traintrack.jks'
-$APKNAME  = 'TrainTrack-1.11.4.apk'
+$APKNAME  = 'TrainTrack-1.11.6.apk'
 
 $env:JAVA_HOME = $JDK
 $env:PATH = (Join-Path $JDK 'bin') + ';' + $env:PATH
 
-Write-Host '== 清理 =='
-foreach ($d in @($OUT, $DIST)) {
-    if (Test-Path $d) {
-        try { Remove-Item -Recurse -Force $d -ErrorAction Stop }
-        catch { Write-Host "skip locked: $d" }
-    }
-}
+if (!$env:TT_SIGN_PASS) { throw 'Set TT_SIGN_PASS for local signing' }
 New-Item -ItemType Directory -Force -Path $GEN, $CLS, $DEX, $DIST | Out-Null
 
 Write-Host '== aapt2 compile =='
@@ -41,8 +35,8 @@ Write-Host '== aapt2 link =='
     --java $GEN `
     --min-sdk-version 26 `
     --target-sdk-version 34 `
-    --version-code 111400 `
-    --version-name '1.11.4' `
+    --version-code 111600 `
+    --version-name '1.11.6' `
     -A (Join-Path $SRC 'assets') `
     (Join-Path $OUT 'res.zip')
 if ($LASTEXITCODE -ne 0) { throw 'aapt2 link 失败' }
@@ -82,32 +76,14 @@ $aligned = Join-Path $OUT 'aligned.apk'
 & (Join-Path $BT 'zipalign.exe') -f 4 $apkPath $aligned
 if ($LASTEXITCODE -ne 0) { throw 'zipalign 失败' }
 
-Write-Host '== 签名 =='
-if (-not (Test-Path $KS)) {
+if (!(Test-Path $KS)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $KS) | Out-Null
-    & (Join-Path $JDK 'bin\keytool.exe') -genkeypair -v `
-        -keystore $KS -alias traintrack -keyalg RSA -keysize 2048 -validity 10000 `
-        -storepass traintrack -keypass traintrack `
-        -dname 'CN=TrainTrack, OU=Doubao, O=Doubao, L=Changsha, ST=Hunan, C=CN'
-    if ($LASTEXITCODE -ne 0) { throw 'keytool 生成签名失败' }
+    & (Join-Path $JDK 'bin/keytool.exe') -genkeypair -keystore $KS -alias traintrack -keyalg RSA -keysize 2048 -validity 10000 -storepass:env TT_SIGN_PASS -keypass:env TT_SIGN_PASS -dname 'CN=TrainTrack'
+    if ($LASTEXITCODE) { throw 'keytool failed' }
 }
-
 $final = Join-Path $DIST $APKNAME
-& (Join-Path $BT 'apksigner.bat') sign --ks $KS --ks-pass 'pass:traintrack' --key-pass 'pass:traintrack' `
-    --out $final $aligned
-if ($LASTEXITCODE -ne 0) { throw 'apksigner 签名失败' }
-
-& (Join-Path $BT 'apksigner.bat') verify --print-certs $final
-
-$size = [math]::Round((Get-Item $final).Length / 1MB, 2)
-Write-Host ''
-Write-Host "构建完成：$final  ($size MB)"
-
-
-
-
-
-
-
-
-
+& (Join-Path $BT 'apksigner.bat') sign --ks $KS --ks-pass env:TT_SIGN_PASS --key-pass env:TT_SIGN_PASS --out $final $aligned
+if ($LASTEXITCODE) { throw 'sign failed' }
+& (Join-Path $BT 'apksigner.bat') verify $final
+if ($LASTEXITCODE) { throw 'verify failed' }
+Write-Host $final

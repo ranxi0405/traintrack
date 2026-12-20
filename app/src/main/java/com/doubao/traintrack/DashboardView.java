@@ -65,7 +65,7 @@ class DashboardView extends View {
         return v * getResources().getDisplayMetrics().density;
     }
 
-    /** 让主刻度落在整齐的数值上：160→20，250→50，350→50 */
+    /** 让主刻度落在整齐的数值上：160→20，250→50，350→50，1000→100（飞机档） */
     private float stepFor(float m) {
         if (m <= 100f) {
             return 10f;
@@ -76,7 +76,10 @@ class DashboardView extends View {
         if (m <= 260f) {
             return 50f;
         }
-        return 50f;
+        if (m <= 600f) {
+            return 50f;
+        }
+        return 100f;
     }
 
     @Override

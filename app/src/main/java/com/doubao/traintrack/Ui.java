@@ -96,15 +96,15 @@ class Ui {
     }
 
     static String kmh(float v) {
-        if (v > 400f) {
-            return "—";                 // 明显异常的均值（跳点/数据缺口）不展示
+        if (v > 1200f) {
+            return "—";                 // 明显异常的均值（跳点/数据缺口）不展示；飞机档 900 上下是正常值
         }
         return String.format(Locale.CHINA, "%.0f", v);
     }
 
     /** 带单位的速度文字：10 km/h 以下留一位小数，别把 3 km/h 写成 0 */
     static String kmhText(float v) {
-        if (v > 400f) {
+        if (v > 1200f) {
             return "—";
         }
         return v < 9.95f

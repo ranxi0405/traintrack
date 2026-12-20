@@ -1,12 +1,14 @@
 # 列车轨迹（TrainTrack）
 
-一个自己用的 Android 行程记录 App：**记录火车 / 汽车的真实轨迹、速度、停站**，把轨迹画在真实地图上，底图可以提前下到手机里离线看。全程本机运行，不联网上传任何行程。
+一个自己用的 Android 行程记录 App：**记录火车 / 汽车 / 飞机的真实轨迹、速度、停站**，把轨迹画在真实地图上，底图可以提前下到手机里离线看。全程本机运行，不联网上传任何行程。
 
 - 包名：`com.doubao.traintrack`
 - 适配：Android 8.0（API 26）及以上，目标 API 34，无需 ROOT
 - 形态：单 APK，纯 Java，**不用 Gradle**，一个 `build.ps1` 直调 aapt2 / javac / d8 / zipalign / apksigner 出包
 - 体积：约 0.16–0.63 MB
-- 版本归档：`releases/` 里从 1.0 到 1.11.4 的安装包，`releases/src/` 是对应版本的源码压缩包（1.9.6–1.9.8 三版未收录，1.11.1–1.11.3 的功能已并入 1.11.4，原因见文末「版本」）
+- 版本归档：`releases/` 里从 1.0 到 1.11.6 的安装包，`releases/src/` 是对应版本的源码压缩包（1.9.6–1.9.8 三版未收录，1.11.1–1.11.3 的功能已并入 1.11.4，原因见文末「版本」）
+
+最新测试版 [1.11.6 APK](releases/TrainTrack-1.11.6.apk) · [源码](releases/src/TrainTrack-src-1.11.6.zip)
 
 ## 功能
 
@@ -35,7 +37,7 @@
 - **离线车站库**：APK 内自带 3,493 个客运站点（OpenStreetMap `railway=station` 节点 × 12306 站名表筛选，© OpenStreetMap contributors / ODbL），0.05° 网格索引，停车时 350 米内最近的站直接起名「信阳站」，不联网、不上传坐标；库外才退回联网取地名，仍可关掉改成"只记地名"
 
 **历史与导出**
-- 历史列表一次性重算回写统计值；卡片右上角筹码标「火车 / 汽车 / 标方式」，长按有菜单（设方式、重命名、删除）
+- 历史列表一次性重算回写统计值；卡片右上角筹码标「火车 / 汽车 / 飞机 / 标方式」，长按有菜单（设方式、重命名、删除）
 - 详情页：统计卡、全程轨迹、速度曲线、区间速度（5 分钟分段，带合计）、停站列表（到站 / 停留 / 发车 + 站位判定）
 - 分享长图高度随内容长，除地图与曲线外，另带「车站到发」（到 / 发 / 停留）与「区间速度」（时段 / 里程 / 均·峰）两张表
 - 导出 GPX、CSV（CSV 导库里原始点，不做清洗，方便自己复核算法）、分享长图
@@ -63,7 +65,7 @@ releases/src/             各版本源码压缩包
 
 ## 构建
 
-需要 Windows + JDK 17 + Android build-tools 34（aapt2 / d8 / zipalign / apksigner）。改 `build.ps1` 顶部的 `$JDK`、`$SDK`、`$ROOT` 三个路径，然后：
+需要 Windows + JDK 17 + Android build-tools 34（aapt2 / d8 / zipalign / apksigner）。设置 JAVA_HOME 和 ANDROID_HOME，分别指向 JDK 和 Android SDK。安装 Android 34 平台。通过环境变量 TT_SIGN_PASS 提供本地签名密码，后续构建沿用同一密钥和密码。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
@@ -100,7 +102,7 @@ java -Dfile.encoding=UTF-8 -cp tools\out com.doubao.traintrack.TT sample-data\sa
 
 ## 版本
 
-已收录 1.0 → 1.9.5、1.9.9 → 1.11.4 的安装包与源码包，逐版变更见 [CHANGELOG.md](CHANGELOG.md)。
+已收录 1.0 → 1.9.5、1.9.9 → 1.11.6 的安装包与源码包，逐版变更见 [CHANGELOG.md](CHANGELOG.md)。
 
 1.9.6–1.9.8 三版**未收录**：这三版把一张作者自己拍的照片做成了应用图标，原包不宜公开，对应源码包也一并略去。这三版的改动在 CHANGELOG 里都有记录，其后的 1.9.9 是基于它们继续修的，用 1.9.9 即可。
 

@@ -8,6 +8,7 @@ import java.util.List;
  * 轨迹分析：清洗 → 平滑 → 隧道补点 → 里程/用时/速度 → 分段 → 停车与发车事件
  */
 class TrackStats {
+    boolean flight;
     List<TrackPoint> points = new ArrayList<>();   // 处理后（含补点、速度已平滑）
     double distance;                               // 米
     long durationMs;
@@ -21,7 +22,22 @@ class TrackStats {
     List<StopEvent> events = new ArrayList<>();
 
     static TrackStats compute(List<TrackPoint> rawIn, long windowMs) {
+        return compute(rawIn, windowMs, "train");
+    }
+
+    /**
+     * mode = train / car / plane。
+     * 火车、汽车的物理上限是 350，所以 520 以上的单帧速度、400 米以上的单帧位移都是坏点；
+     * 飞机巡航 800–900 km/h（每秒 250 米），按车的口径会被整段丢掉、最高速被压成 350，
+     * 于是"平均 850、最高 350"自相矛盾。这一版按 mode 换一套口径。
+     */
+    static TrackStats compute(List<TrackPoint> rawIn, long windowMs, String mode) {
+        boolean plane = "plane".equals(mode);
+        float capK = plane ? 1150f : 520f;          // 单帧速度上限
+        double frameMax = plane ? 1500.0 : 400.0;   // 单帧位移上限
+        float maxCap = plane ? 1150f : 350f;        // 最高速封顶
         TrackStats s = new TrackStats();
+        s.flight = plane;
         if (rawIn == null || rawIn.isEmpty()) {
             return s;
         }
@@ -56,7 +72,10 @@ class TrackStats {
                 // 这一帧最多能走多远：3 倍精度，或参考车速的 2.5 倍再加 30 米（高铁断档恢复也放行）
                 double allow = Math.max(3.0 * Math.max(q.acc, 5f),
                         Math.max(prev.kmh(), q.kmh()) / 3.6 * (dt / 1000.0) * 2.5 + 30.0);
-                if (v > 139.0 || d > allow) {   // 超过 500 km/h，或明显超出物理可能
+                // 位移速度超过物理可能（火车、汽车 500 km/h 就离谱；飞机巡航 900 必须放行）就算跳点
+                if (plane) allow = flightAllowance(q.acc, Math.max(prev.kmh(), q.kmh()), dt / 1000.0);
+                double vMaxMS = plane ? 330.0 : 139.0;
+                if (v > vMaxMS || d > allow) {
                     jumps++;
                     if (jumps < 3) {
                         continue;
@@ -98,11 +117,11 @@ class TrackStats {
             if (posK <= 2.0 && gpsK > 15.0) {
                 gpsK = Math.max(posK, 3.0);
             }
-            if (gpsK > 520.0) {          // 再快也是假数据
-                gpsK = Math.min(posK, 520.0);
+            if (gpsK > capK) {           // 再快也是假数据（飞机档放到 1150）
+                gpsK = Math.min(posK, capK);
             }
             double dvMax = Math.max(40.0, 15.0 * (dt / 1000.0));
-            if (lastK > 1.0 && Math.abs(gpsK - lastK) > dvMax) {
+            if (!plane && lastK > 1.0 && Math.abs(gpsK - lastK) > dvMax) {
                 double step = Math.max(20.0, 7.5 * (dt / 1000.0));
                 gpsK = Math.max(0.0, lastK + (gpsK > lastK ? step : -step));
             }
@@ -130,11 +149,11 @@ class TrackStats {
                 continue;                // 断档重锚帧、超长帧（丢星）不参与，免得把跨距当速度
             }
             double d = Geo.distance(a.lat, a.lon, b.lat, b.lon);
-            if (d > 400.0) {
-                continue;                // 单帧挪 400 米以上，按定位乱跳丢掉
+            if (d > frameMax) {
+                continue;                // 单帧挪得太远（火车 400 米 / 飞机 1500 米以上），按定位乱跳丢掉
             }
             float v = (float) (d / (dt / 1000.0) * 3.6);
-            if (v <= 520f) {
+            if (v <= capK) {
                 fs[i] = v;
             }
         }
@@ -185,7 +204,7 @@ class TrackStats {
                 // 位置在动时，GPS 报 0（隧道、丢星）也不许把曲线压平；报得太离谱则按位移封顶
                 v = Math.max(ps, Math.min(g, ps * 1.35f + 8f));
             }
-            sp[i] = Math.min(520f, v);
+            sp[i] = Math.min(capK, v);
         }
         // 正向、反向各一遍低通，再来一次三点加权：落到屏幕上的是连贯曲线，不是锯齿
         float ema = sp[0];
@@ -346,14 +365,14 @@ class TrackStats {
         }
         s.distance = dist;
         s.movingMs = moving;
-        // 车型物理上限：国内载客列车最高 350（京沪复兴号），汽车也不会更高。
+        // 物理上限：火车最高 350（京沪复兴号），汽车也不会更高；飞机档按 1150 封（客机巡航 900 上下）。
         // 旧档案（1.10.0 那代）里 402.9 这种坏帧，回看时也就被压在 350，不再当成"最高速"往外报。
-        s.maxKmh = Math.min(350f, maxK);
+        s.maxKmh = Math.min(maxCap, maxK);
         s.avgKmh = s.durationMs > 0 ? (float) (dist / (s.durationMs / 1000.0) * 3.6) : 0f;
         s.movingAvgKmh = moving > 0 ? (float) (dist / (moving / 1000.0) * 3.6) : 0f;
         // 平均按位移累计算、峰值按帧算：偶尔峰值少了一帧，屏幕上就会出现"平均 > 最高"这种自相矛盾
         if (s.movingAvgKmh > s.maxKmh) {
-            s.maxKmh = Math.min(350f, s.movingAvgKmh);
+            s.maxKmh = Math.min(maxCap, s.movingAvgKmh);
         }
 
         // 6. 分段（默认 5 分钟）
@@ -390,6 +409,8 @@ class TrackStats {
         long lastDur = Math.max(1, t1 - seg.startTs);
         seg.avgKmh = (float) (segDist / (lastDur / 1000.0) * 3.6);
         s.segments.add(seg);
+
+        if (plane) return s;
 
         // 7. 停车 / 发车事件（低于 3 km/h 持续 60 秒记为停站）
         long stopBegin = -1;
@@ -470,6 +491,10 @@ class TrackStats {
         }
 
         return s;
+    }
+
+    static double flightAllowance(double accuracy, double speed, double seconds) {
+        return Math.max(3.0 * accuracy, Math.max(speed, 900.0) / 3.6 * seconds * 3.0 + 300.0);
     }
 
     int stopCount() {

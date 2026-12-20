@@ -13,3 +13,18 @@ traintrack_*.csv
 tools/out/
 tools/sample/
 __pycache__/
+
+# 私人行程和本地签名材料
+手机记录/
+*.csv
+*.gpx
+*.kml
+*.kmz
+*.db*
+*.sqlite*
+keystore/
+*.jks
+*.keystore
+*.p12
+.env
+local.properties

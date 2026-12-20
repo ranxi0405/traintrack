@@ -46,8 +46,9 @@ public class TT {
             pts.add(p);
         }
         r.close();
+        String mode = a.length > 1 ? a[1] : "train";
         long t0 = System.currentTimeMillis();
-        TrackStats st = TrackStats.compute(pts, 5 * 60 * 1000L);
+        TrackStats st = TrackStats.compute(pts, 5 * 60 * 1000L, mode);
         long cost = System.currentTimeMillis() - t0;
         int interp = 0, gap = 0;
         for (TrackPoint p : st.points) {

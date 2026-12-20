@@ -213,7 +213,7 @@ class ShareCard {
         // 补充信息
         p.setColor(Ui.SUB);
         p.setTextSize(26f);
-        c.drawText(stopRows > 0
+        c.drawText(st.flight ? "轨迹点 " + st.points.size() + " 个" : stopRows > 0
                         ? String.format(Locale.CHINA, "轨迹点 %d 个 · 停站 %d 次 · 区间 %d 段", st.points.size(), stops.size(), segs.size())
                         : String.format(Locale.CHINA, "轨迹点 %d 个 · 停站 %d 次 · 隧道补点 %d 个",
                         st.points.size(), st.stopCount(), st.interpCount),
